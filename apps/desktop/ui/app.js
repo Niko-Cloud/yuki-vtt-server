@@ -55,6 +55,9 @@ function draw(status) {
   drawWifi(status);
 
   $('waiting-card').hidden = status.requests.length === 0;
+  // Phones coming back on the wifi (after the laptop's address changed, say): one click.
+  const returning = status.requests.filter((request) => request.wifi);
+  $('all-back').hidden = returning.length < 2;
   $('waiting').replaceChildren(
     ...status.requests.map((request) => {
       const row = document.createElement('li');
@@ -313,6 +316,11 @@ $('table-page').addEventListener('click', () => {
   if (latest?.wifi.table) run('open_table_page', { id: latest.wifi.table.id });
 });
 $('wifi-signout').addEventListener('click', () => run('wifi_sign_everyone_out'));
+$('all-back').addEventListener('click', async () => {
+  for (const request of latest?.requests.filter((r) => r.wifi) ?? []) {
+    await run('answer_request', { tableId: request.tableId, id: request.id, accept: true });
+  }
+});
 $('wifi-fix').addEventListener('click', () => run('open_network_settings'));
 
 $('pair-website').value = localStorage.getItem('website') ?? '';

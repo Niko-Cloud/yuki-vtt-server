@@ -197,15 +197,33 @@ pub async fn wifi_door(
             "The table didn't accept this. Reload the page",
         );
     }
+    let own = format!("http://{host}");
     let origin = request
         .headers()
         .get("origin")
-        .and_then(|v| v.to_str().ok());
-    if origin.is_some_and(|origin| origin != format!("http://{host}")) {
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    // A page left on the old address after the laptop moved may look for it here and move its
+    // seat: those two routes answer it across addresses.
+    let moving = origin.as_deref().is_some_and(|o| {
+        o != own
+            && state.lan.is_old_origin(o)
+            && matches!(
+                parts(request.uri().path()).as_slice(),
+                ["lan", "hello"] | ["lan", "move"]
+            )
+    });
+    if !moving && origin.as_deref().is_some_and(|o| o != own) {
         tracing::warn!("wifi request from another page refused: {origin:?}");
         return refused(
             StatusCode::FORBIDDEN,
             "The table didn't accept this. Reload the page",
+        );
+    }
+    if moving && request.method() == Method::OPTIONS {
+        return cross_address(
+            StatusCode::NO_CONTENT.into_response(),
+            origin.as_deref().unwrap_or(""),
         );
     }
     if secrets(&request)
@@ -226,7 +244,29 @@ pub async fn wifi_door(
     }
     state.lan.reached();
     request.extensions_mut().insert(Door::Wifi);
-    next.run(request).await
+    let response = next.run(request).await;
+    match origin.filter(|_| moving) {
+        Some(origin) => cross_address(response, &origin),
+        None => response,
+    }
+}
+
+// Lets the page on the old address read the answer (and send its seat's key).
+fn cross_address(mut response: Response, origin: &str) -> Response {
+    let headers = response.headers_mut();
+    if let Ok(origin) = origin.parse() {
+        headers.insert("access-control-allow-origin", origin);
+    }
+    headers.insert(
+        "access-control-allow-methods",
+        axum::http::HeaderValue::from_static("GET, POST"),
+    );
+    headers.insert(
+        "access-control-allow-headers",
+        axum::http::HeaderValue::from_static("content-type, x-seat-token, authorization"),
+    );
+    headers.insert("vary", axum::http::HeaderValue::from_static("origin"));
+    response
 }
 
 #[derive(Deserialize)]
@@ -332,6 +372,48 @@ pub async fn make_pass(
     })))
 }
 
+/// `GET /api/lan/hello`, on the wifi: which host this is, and nothing else. A page that lost
+/// the table looks along its network for the same install id.
+pub async fn hello(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "app": "yuki-vtt-server",
+        "install": state.lan.install_id(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveAsk {
+    party_id: String,
+}
+
+/// `POST /api/lan/move`, on the wifi (also from a page still on the laptop's old address): a
+/// one-time pass for this page's own seat (or the DM's key) at the new address. Using it gives
+/// a fresh token there and ends the old one, so a copied link can't take the seat.
+pub async fn move_seat(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(ask): Json<MoveAsk>,
+) -> crate::error::Result<Json<Value>> {
+    let credentials = crate::access::Credentials::from(&headers, None);
+    let access = crate::access::at_table(&state, &ask.party_id, &credentials)?;
+    let (seat, old) = if access.role == crate::access::Role::Dm {
+        (None, credentials.key.clone())
+    } else {
+        let token = credentials.seat.clone().unwrap_or_default();
+        let seat = seat_of(&state.db(), &token)?.map(|(seat, _)| seat);
+        (seat, Some(token))
+    };
+    let pass = crate::ids::secret();
+    let expires = crate::ids::now() + PASS_MS;
+    state.db().execute(
+        "INSERT INTO lan_passes (pass_hash, table_id, seat_id, standby, expires_at, ends_token) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+        params![crate::ids::hash(&pass), ask.party_id, seat, expires, old.map(|t| crate::ids::hash(&t))],
+    )?;
+    Ok(Json(json!({ "code": pass })))
+}
+
 /// `POST /api/lan/pass/use`, on the wifi: the pass becomes this phone's wifi token for the
 /// seat (or the DM's wifi key). The page the pass came from hears that the seat moved.
 pub async fn use_pass(
@@ -339,13 +421,13 @@ pub async fn use_pass(
     Json(body): Json<Code>,
 ) -> crate::error::Result<Json<Value>> {
     let hash = crate::ids::hash(&body.code);
-    let found: Option<(String, Option<String>, i64)> = {
+    let found: Option<(String, Option<String>, i64, Option<String>)> = {
         let db = state.db();
         let found = db
             .query_row(
-                "SELECT table_id, seat_id, expires_at FROM lan_passes WHERE pass_hash = ?1",
+                "SELECT table_id, seat_id, expires_at, ends_token FROM lan_passes WHERE pass_hash = ?1",
                 [&hash],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
         db.execute("DELETE FROM lan_passes WHERE pass_hash = ?1", [&hash])?;
@@ -357,9 +439,20 @@ pub async fn use_pass(
             "That link ran out: scan the table's code again",
         )
     };
-    let (table_id, seat_id, expires) = found.ok_or_else(ran_out)?;
+    let (table_id, seat_id, expires, ends) = found.ok_or_else(ran_out)?;
     if expires < crate::ids::now() {
         return Err(ran_out());
+    }
+    // A move ends the token (or DM key) it was made with.
+    if let Some(ends) = &ends {
+        match &seat_id {
+            Some(_) => {
+                state
+                    .db()
+                    .execute("DELETE FROM lan_tokens WHERE token_hash = ?1", [ends])?;
+            }
+            None => state.lan.end_dm_key_hash(ends),
+        }
     }
     let answer = match &seat_id {
         None => json!({ "partyId": table_id, "key": state.lan.dm_key() }),
@@ -785,6 +878,18 @@ impl Lan {
         let old = locked(&self.inner.old)
             .is_some_and(|(a, until)| until > Instant::now() && a.to_string() == host);
         current || old
+    }
+
+    /// A page still on the address the laptop moved away from (for a minute): it may look for
+    /// the host at its new address, and move its seat there.
+    pub fn is_old_origin(&self, origin: &str) -> bool {
+        locked(&self.inner.old)
+            .is_some_and(|(a, until)| until > Instant::now() && origin == format!("http://{a}"))
+    }
+
+    /// Ends a DM wifi key known only by its hash (a move made with it was used).
+    pub fn end_dm_key_hash(&self, hash: &str) {
+        locked(&self.inner.dm_keys).remove(hash);
     }
 
     /// Where the wifi listens now: set by the listener as it opens and moves (and by tests).

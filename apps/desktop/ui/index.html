@@ -117,7 +117,12 @@
       </dialog>
 
       <section id="waiting-card" class="card card--main" hidden aria-live="polite">
-        <h2>Waiting to join</h2>
+        <div class="row row--between">
+          <h2>Waiting to join</h2>
+          <button id="all-back" type="button" class="button button--main" hidden>
+            Let them all back in
+          </button>
+        </div>
         <ul id="waiting" class="tables"></ul>
       </section>
 

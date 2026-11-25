@@ -210,6 +210,11 @@ const STEPS: &[&str] = &[
     );
     CREATE INDEX lan_claims_by_table ON lan_claims(table_id, created_at);
 "#,
+    // A pass made to move a page to the laptop's new address ends the token (or DM key) it was
+    // made with, by hash, once used.
+    r#"
+    ALTER TABLE lan_passes ADD COLUMN ends_token TEXT;
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

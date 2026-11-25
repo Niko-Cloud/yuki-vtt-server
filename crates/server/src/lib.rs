@@ -229,4 +229,7 @@ fn api() -> Router<AppState> {
         .route("/lan/claim", post(lan::claim))
         .route("/lan/screen", post(lan::screen))
         .route("/lan/shown", get(lan::shown))
+        // After the laptop's address changed: which host this is, and moving a seat here.
+        .route("/lan/hello", get(lan::hello))
+        .route("/lan/move", post(lan::move_seat))
 }

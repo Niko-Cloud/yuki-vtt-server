@@ -997,3 +997,147 @@ mod short_address {
         assert_eq!(view["you"]["screen"], true);
     }
 }
+
+mod moving {
+    use super::*;
+    use serde_json::json;
+    use yuki_vtt_server::lan;
+
+    const NEW: &str = "192.168.1.40:4611";
+
+    #[tokio::test]
+    async fn a_page_on_the_old_address_finds_the_host_and_moves_its_seat() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (seat, _) = join(&app, &t.invite, "Mira", "user-2").await;
+        let old_token = lan::give_token(&state.db(), &t.id, &seat).unwrap();
+        state.lan.set_install_id("install-1".into());
+        // The router gave the laptop a new address.
+        state.lan.set_address(Some(NEW.parse().unwrap()));
+        let from_old = [("host", NEW), ("origin", "http://192.168.1.23:4611")];
+
+        let (status, hello) = wifi_call(&wifi, "GET", "/lan/hello", &from_old, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hello["install"], "install-1");
+        let (status, moved) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/move",
+            &[from_old[0], from_old[1], ("x-seat-token", &old_token)],
+            Some(json!({ "partyId": t.id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+        // Anything else from the old page is still refused at the new address.
+        let path = format!("/tables/{}", t.id);
+        let (status, _) = wifi_call(
+            &wifi,
+            "GET",
+            &path,
+            &[from_old[0], from_old[1], ("x-seat-token", &old_token)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // The new page uses the code: a fresh token works, the old one ends.
+        let at_new = [("host", NEW), ("origin", "http://192.168.1.40:4611")];
+        let (status, used) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/pass/use",
+            &at_new,
+            Some(json!({ "code": moved["code"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{used}");
+        let fresh = used["seatToken"].as_str().unwrap();
+        let (status, _) = wifi_call(
+            &wifi,
+            "GET",
+            &path,
+            &[at_new[0], at_new[1], ("x-seat-token", fresh)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = wifi_call(
+            &wifi,
+            "GET",
+            &path,
+            &[at_new[0], at_new[1], ("x-seat-token", &old_token)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_old_page_may_read_the_answers_across_addresses() {
+        use tower::ServiceExt;
+        let (_, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        state.lan.set_address(Some(NEW.parse().unwrap()));
+        let response = wifi
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/lan/move")
+                    .header("host", NEW)
+                    .header("origin", "http://192.168.1.23:4611")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response.headers()["access-control-allow-origin"],
+            "http://192.168.1.23:4611"
+        );
+        // A page that was never this laptop's gets no such answer.
+        let (status, _) = wifi_call(
+            &wifi,
+            "GET",
+            "/lan/hello",
+            &[("host", NEW), ("origin", "http://192.168.1.77:4611")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_dm_moves_too_and_the_old_wifi_key_ends() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let old_key = state.lan.dm_key();
+        let bearer = format!("Bearer {old_key}");
+        let (status, moved) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/move",
+            &[("authorization", &bearer)],
+            Some(json!({ "partyId": t.id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+        let (_, used) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/pass/use",
+            &[],
+            Some(json!({ "code": moved["code"] })),
+        )
+        .await;
+        let fresh = format!("Bearer {}", used["key"].as_str().unwrap());
+        let path = format!("/tables/{}", t.id);
+        let (_, view) = wifi_call(&wifi, "GET", &path, &[("authorization", &fresh)], None).await;
+        assert_eq!(view["you"]["role"], "dm");
+        let (status, _) = wifi_call(&wifi, "GET", &path, &[("authorization", &bearer)], None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
