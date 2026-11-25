@@ -219,4 +219,9 @@ fn api() -> Router<AppState> {
         .route("/seat", get(seats::pull).put(seats::push).delete(seats::leave))
         // The wifi table's own: the DM's sign-in with the window's code.
         .route("/lan/dm", post(lan::dm_sign_in).delete(lan::dm_sign_out))
+        // Onto the wifi table from a page that holds a seat: made through the tunnel, used on
+        // the wifi; and where the wifi table is.
+        .route("/lan/pass", post(lan::make_pass))
+        .route("/lan/pass/use", post(lan::use_pass))
+        .route("/lan/where", get(lan::where_is))
 }

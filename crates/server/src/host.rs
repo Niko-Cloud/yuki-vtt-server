@@ -132,7 +132,12 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
         helpers.push(task);
         // The website learns each new address, so the DM's invite links keep working.
         if let Some((site, key)) = paired {
-            helpers.push(website::check_in(site, key, address.clone()));
+            helpers.push(website::check_in(
+                site,
+                key,
+                address.clone(),
+                state.lan.clone(),
+            ));
         }
         Some(address)
     } else {

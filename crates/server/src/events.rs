@@ -94,6 +94,16 @@ impl Events {
             .send(json!({ "type": "view", "view": view }).to_string());
     }
 
+    /// A seat's page moved onto the wifi table with a pass: the page it came from hears it, to
+    /// let go of the table there. No seat is the DM's (only those who run the table hear it).
+    pub fn moved(&self, table_id: &str, seat_id: Option<&str>) {
+        let event = json!({ "type": "moved", "seatId": seat_id, "dm": seat_id.is_none() });
+        let _ = self.channel(table_id).send(format!(
+            "{FOR_SOME}{}{FOR_SOME}{event}",
+            seat_id.unwrap_or("")
+        ));
+    }
+
     /// Someone pressed the X-card: every screen shows it at once, with no name.
     pub fn xcard(&self, table_id: &str) {
         let _ = self

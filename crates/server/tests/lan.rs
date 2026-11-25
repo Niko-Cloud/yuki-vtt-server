@@ -451,3 +451,195 @@ mod keys {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
+
+mod passes {
+    use super::*;
+    use serde_json::json;
+
+    async fn pass(
+        app: &axum::Router,
+        who: As<'_>,
+        table: &str,
+        standby: bool,
+    ) -> (StatusCode, serde_json::Value) {
+        call(
+            app,
+            who,
+            "POST",
+            "/lan/pass",
+            Some(json!({ "partyId": table, "standby": standby })),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_seat_on_the_website_passes_onto_the_wifi_once() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (seat, website_token) = join(&app, &t.invite, "Mira", "user-2").await;
+        let mut heard = state.events.listen(&t.id);
+
+        let (status, given) = pass(&app, As::Seat(&website_token), &t.id, false).await;
+        assert_eq!(status, StatusCode::OK, "{given}");
+        assert_eq!(given["address"], format!("http://{WIFI}"));
+        let code = given["pass"].as_str().unwrap();
+        let (status, used) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/pass/use",
+            &[],
+            Some(json!({ "code": code })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{used}");
+        assert_eq!(used["seatId"], seat.as_str());
+        assert_eq!(used["screen"], false);
+        let token = used["seatToken"].as_str().unwrap();
+        let (status, view) = wifi_call(
+            &wifi,
+            "GET",
+            &format!("/tables/{}", t.id),
+            &[("x-seat-token", token)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["you"]["seatIds"][0], seat.as_str());
+        // The page it came from hears the seat moved; nobody else's seat does.
+        let event = heard.recv().await.unwrap();
+        assert!(event.contains(r#""type":"moved""#), "{event}");
+        assert!(
+            yuki_vtt_server::events::for_me(event.clone(), false, std::slice::from_ref(&seat))
+                .is_some()
+        );
+        assert!(yuki_vtt_server::events::for_me(event, false, &["someone-else".into()]).is_none());
+
+        // Once only.
+        let (status, _) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/pass/use",
+            &[],
+            Some(json!({ "code": code })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn passes_run_out_and_need_the_wifi_on() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (_, website_token) = join(&app, &t.invite, "Mira", "user-2").await;
+        let (_, given) = pass(&app, As::Seat(&website_token), &t.id, false).await;
+        state
+            .db()
+            .execute("UPDATE lan_passes SET expires_at = 0", [])
+            .unwrap();
+        let (status, _) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/pass/use",
+            &[],
+            Some(json!({ "code": given["pass"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Nobody else gets one, and none with the wifi off.
+        let (status, _) = pass(&app, As::Nobody, &t.id, false).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        state.lan.forget();
+        let (status, _) = pass(&app, As::Seat(&website_token), &t.id, false).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn the_dm_passes_onto_the_wifi_as_the_dm() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (status, given) = pass(&app, As::Dm, &t.id, false).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, used) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/pass/use",
+            &[],
+            Some(json!({ "code": given["pass"] })),
+        )
+        .await;
+        let bearer = format!("Bearer {}", used["key"].as_str().unwrap());
+        let (_, view) = wifi_call(
+            &wifi,
+            "GET",
+            &format!("/tables/{}", t.id),
+            &[("authorization", &bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(view["you"]["role"], "dm");
+    }
+
+    #[tokio::test]
+    async fn a_seat_keeps_only_its_newest_standby_passes() {
+        let (app, state) = host_and_state();
+        let _wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (_, website_token) = join(&app, &t.invite, "Mira", "user-2").await;
+        for _ in 0..5 {
+            let (status, _) = pass(&app, As::Seat(&website_token), &t.id, true).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let kept: i64 = state
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM lan_passes WHERE standby = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 3);
+    }
+
+    #[tokio::test]
+    async fn says_where_the_wifi_is_and_whether_the_player_is_in_the_room() {
+        let (app, state) = host_and_state();
+        let t = table(&app).await;
+        let (_, website_token) = join(&app, &t.invite, "Mira", "user-2").await;
+        let path = format!("/lan/where?table={}", t.id);
+        let (_, said) = call(&app, As::Seat(&website_token), "GET", &path, None).await;
+        assert_eq!(said, json!({ "on": false, "here": false }));
+        let _wifi = wifi_of(&state);
+        state
+            .lan
+            .set_public_ip(Some("203.0.113.7".parse().unwrap()));
+        for (from, here) in [("203.0.113.7", true), ("198.51.100.4", false)] {
+            let response = {
+                use tower::ServiceExt;
+                app.clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .uri(format!("/api{path}"))
+                            .header("x-seat-token", &website_token)
+                            .header("cf-connecting-ip", from)
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            };
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let said: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(said["on"], true);
+            assert_eq!(said["address"], format!("http://{WIFI}"));
+            assert_eq!(said["here"], here, "{from}");
+        }
+        let (status, _) = call(&app, As::Nobody, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}

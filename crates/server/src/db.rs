@@ -185,6 +185,19 @@ const STEPS: &[&str] = &[
     );
     CREATE INDEX lan_tokens_by_seat ON lan_tokens(seat_id);
 "#,
+    // One-time passes onto the wifi table, made through the tunnel by a page that already
+    // holds a seat (or by the DM): a minute long, or twelve hours for a standby one a page keeps
+    // in case the internet drops. A null seat is the DM's.
+    r#"
+    CREATE TABLE lan_passes (
+        pass_hash TEXT PRIMARY KEY,
+        table_id TEXT NOT NULL REFERENCES tables(id) ON DELETE CASCADE,
+        seat_id TEXT REFERENCES seats(id) ON DELETE CASCADE,
+        standby INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX lan_passes_by_seat ON lan_passes(seat_id);
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

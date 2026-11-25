@@ -257,6 +257,168 @@ pub async fn dm_sign_out(
     StatusCode::NO_CONTENT
 }
 
+// A pass lasts a minute; a standby one twelve hours. A seat keeps at most a few standby ones.
+const PASS_MS: i64 = 60 * 1000;
+const STANDBY_MS: i64 = 12 * 60 * 60 * 1000;
+const MOST_STANDBY: i64 = 3;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassAsk {
+    party_id: String,
+    #[serde(default)]
+    standby: bool,
+}
+
+fn wifi_url(state: &AppState) -> Option<String> {
+    state.lan.address().map(|a| format!("http://{a}"))
+}
+
+/// `POST /api/lan/pass`, through the tunnel: a page that holds a seat (or the DM) gets a
+/// one-time pass onto the wifi table, and where the wifi table is. The website asks for one to
+/// sign a scanning phone in; the map room, to switch to the wifi or to keep in case the internet
+/// drops (`standby`).
+pub async fn make_pass(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(ask): Json<PassAsk>,
+) -> crate::error::Result<Json<Value>> {
+    let access = crate::access::at_table(
+        &state,
+        &ask.party_id,
+        &crate::access::Credentials::from(&headers, None),
+    )?;
+    let Some(address) = wifi_url(&state) else {
+        return Err(AppError::conflict("The DM's wifi table is off"));
+    };
+    // The DM's own (not a co-DM's: they hold a seat).
+    let seat = if access.role == crate::access::Role::Dm {
+        None
+    } else {
+        let token = headers
+            .get("x-seat-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let db = state.db();
+        seat_of(&db, token)?.map(|(seat, _)| seat)
+    };
+    let pass = crate::ids::secret();
+    let now = crate::ids::now();
+    let expires = now + if ask.standby { STANDBY_MS } else { PASS_MS };
+    {
+        let db = state.db();
+        db.execute("DELETE FROM lan_passes WHERE expires_at < ?1", [now])?;
+        db.execute(
+            "INSERT INTO lan_passes (pass_hash, table_id, seat_id, standby, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![crate::ids::hash(&pass), ask.party_id, seat, ask.standby, expires],
+        )?;
+        // Only the newest few standby passes per seat: a page asks for a new one every hour.
+        if ask.standby {
+            db.execute(
+                "DELETE FROM lan_passes WHERE standby = 1 AND table_id = ?1 AND seat_id IS ?2 AND pass_hash NOT IN (
+                    SELECT pass_hash FROM lan_passes WHERE standby = 1 AND table_id = ?1 AND seat_id IS ?2
+                    ORDER BY expires_at DESC LIMIT ?3)",
+                params![ask.party_id, seat, MOST_STANDBY],
+            )?;
+        }
+    }
+    Ok(Json(json!({
+        "pass": pass,
+        "address": address,
+        "expiresAt": crate::ids::iso(expires),
+    })))
+}
+
+/// `POST /api/lan/pass/use`, on the wifi: the pass becomes this phone's wifi token for the
+/// seat (or the DM's wifi key). The page the pass came from hears that the seat moved.
+pub async fn use_pass(
+    State(state): State<AppState>,
+    Json(body): Json<Code>,
+) -> crate::error::Result<Json<Value>> {
+    let hash = crate::ids::hash(&body.code);
+    let found: Option<(String, Option<String>, i64)> = {
+        let db = state.db();
+        let found = db
+            .query_row(
+                "SELECT table_id, seat_id, expires_at FROM lan_passes WHERE pass_hash = ?1",
+                [&hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        db.execute("DELETE FROM lan_passes WHERE pass_hash = ?1", [&hash])?;
+        found
+    };
+    let ran_out = || {
+        AppError::new(
+            StatusCode::UNAUTHORIZED,
+            "That link ran out: scan the table's code again",
+        )
+    };
+    let (table_id, seat_id, expires) = found.ok_or_else(ran_out)?;
+    if expires < crate::ids::now() {
+        return Err(ran_out());
+    }
+    let answer = match &seat_id {
+        None => json!({ "partyId": table_id, "key": state.lan.dm_key() }),
+        Some(seat) => {
+            let db = state.db();
+            let token = give_token(&db, &table_id, seat)?;
+            let screen: String =
+                db.query_row("SELECT kind FROM seats WHERE id = ?1", [seat], |row| {
+                    row.get(0)
+                })?;
+            json!({ "partyId": table_id, "seatId": seat, "seatToken": token, "screen": screen == "screen" })
+        }
+    };
+    state.events.moved(&table_id, seat_id.as_deref());
+    Ok(Json(answer))
+}
+
+#[derive(Deserialize)]
+pub struct WhereAsk {
+    table: String,
+}
+
+/// `GET /api/lan/where?table=`, through the tunnel, for anyone at the table: whether the wifi
+/// table is on, where, and whether the one asking looks to be in the room (on the same home
+/// connection as this laptop), for the "switch to the faster wifi" offer.
+pub async fn where_is(
+    State(state): State<AppState>,
+    axum::extract::Query(ask): axum::extract::Query<WhereAsk>,
+    request: Request,
+) -> crate::error::Result<Json<Value>> {
+    let credentials = crate::access::Credentials::from(request.headers(), None);
+    crate::access::at_table(&state, &ask.table, &credentials)?;
+    let Some(address) = wifi_url(&state) else {
+        return Ok(Json(json!({ "on": false, "here": false })));
+    };
+    let asking = crate::limits::client(
+        request.headers(),
+        request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip()),
+    )
+    .and_then(|ip| ip.parse::<IpAddr>().ok());
+    let here = match (asking, state.lan.public_ip()) {
+        (Some(a), Some(b)) => same_home(a, b),
+        _ => false,
+    };
+    Ok(Json(
+        json!({ "on": true, "address": address, "here": here }),
+    ))
+}
+
+/// Two internet addresses of the same home connection: the same IPv4 address, or the same
+/// first half of an IPv6 one (a home's /64).
+pub fn same_home(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a == b,
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
+        _ => false,
+    }
+}
+
 /// What the host keeps about the wifi while it runs.
 #[derive(Clone, Default)]
 pub struct Lan {
@@ -682,6 +844,19 @@ mod tests {
         lan.forget();
         assert!(!lan.accepts_host("192.168.1.40:4611"));
         assert!(!lan.accepts_host("192.168.1.23:4611"));
+    }
+
+    #[test]
+    fn tells_one_home_connection_from_another() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(same_home(ip("203.0.113.7"), ip("203.0.113.7")));
+        assert!(!same_home(ip("203.0.113.7"), ip("203.0.113.8")));
+        assert!(same_home(
+            ip("2001:db8:1:2::10"),
+            ip("2001:db8:1:2:abcd::99")
+        ));
+        assert!(!same_home(ip("2001:db8:1:2::10"), ip("2001:db8:1:3::10")));
+        assert!(!same_home(ip("203.0.113.7"), ip("2001:db8::1")));
     }
 
     #[test]
