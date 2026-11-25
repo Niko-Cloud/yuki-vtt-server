@@ -252,3 +252,49 @@ pub async fn laid_picture(
     assert_eq!(status, StatusCode::OK, "{body}");
     asset
 }
+
+/// The wifi table's address in the tests.
+pub const WIFI: &str = "192.168.1.23:4611";
+
+/// The same host as the wifi reaches it, listening at `WIFI`.
+pub fn wifi_of(state: &AppState) -> Router {
+    state.lan.set_address(Some(WIFI.parse().unwrap()));
+    yuki_vtt_server::wifi_app(state.clone())
+}
+
+/// A call through the wifi door, as the wifi table's own page makes it. A header given
+/// replaces the page's own; given as empty, it takes it away.
+pub async fn wifi_call(
+    app: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let body = body
+        .map(|b| Body::from(b.to_string()))
+        .unwrap_or_else(Body::empty);
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("/api{path}"))
+        .header("content-type", "application/json")
+        .header("host", WIFI)
+        .header("origin", format!("http://{WIFI}"))
+        .body(body)
+        .unwrap();
+    for (name, value) in headers {
+        let name = axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap();
+        if value.is_empty() {
+            request.headers_mut().remove(name);
+        } else {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
+    }
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}

@@ -29,6 +29,8 @@ pub struct Running {
     stop: Option<oneshot::Sender<()>>,
     server: JoinHandle<()>,
     helpers: Vec<JoinHandle<()>>,
+    // The wifi table, while it's on.
+    wifi: Option<crate::lan::Listener>,
     // The computer stays awake while this is held: until the host stops.
     _awake: crate::awake::Awake,
 }
@@ -42,6 +44,18 @@ pub fn owner_key(data: &Path) -> std::io::Result<String> {
     let key = ids::secret();
     secrets::write(&path, &key)?;
     Ok(key)
+}
+
+/// This data folder's install id, made on the first start and kept: how a page that lost the
+/// wifi table knows it found this host again, and not another one on the same network.
+pub fn install_id(data: &Path) -> std::io::Result<String> {
+    let path = data.join("install-id");
+    if let Some(id) = secrets::read(&path)? {
+        return Ok(id);
+    }
+    let id = ids::id();
+    secrets::write(&path, &id)?;
+    Ok(id)
 }
 
 /// Switches the host on. It listens on this computer only; players come in through the
@@ -82,6 +96,9 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
             allowed_origins: options.origins,
             data_dir: options.data.clone(),
         },
+    );
+    state.lan.set_install_id(
+        install_id(&options.data).map_err(problem("Couldn't keep the install id"))?,
     );
     let address = SocketAddr::from(([127, 0, 0, 1], options.port));
     let listener = tokio::net::TcpListener::bind(address)
@@ -138,6 +155,7 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
         stop: Some(stop),
         server,
         helpers,
+        wifi: None,
         _awake: crate::awake::keep_awake(),
     })
 }
@@ -150,8 +168,34 @@ impl Running {
             .and_then(|address| address.borrow().clone())
     }
 
+    /// Opens the wifi table on one of this computer's networks (an adapter from
+    /// `lan::networks`), and answers where it listens.
+    pub async fn open_wifi(&mut self, adapter: &str) -> Result<SocketAddr, String> {
+        self.close_wifi().await;
+        let listener =
+            crate::lan::Listener::open(self.state.clone(), adapter.to_string(), crate::lan::PORT)
+                .await?;
+        self.wifi = Some(listener);
+        self.state
+            .lan
+            .address()
+            .ok_or_else(|| "The wifi table closed again".to_string())
+    }
+
+    /// Closes the wifi table; the DM's wifi keys end with it.
+    pub async fn close_wifi(&mut self) {
+        if let Some(wifi) = self.wifi.take() {
+            wifi.close().await;
+        }
+    }
+
+    pub fn wifi_on(&self) -> bool {
+        self.wifi.is_some()
+    }
+
     /// Switches the host off: the tunnel closes, open screens are let go, the port is freed.
     pub async fn stop(mut self) {
+        self.close_wifi().await;
         for helper in self.helpers.drain(..) {
             helper.abort();
         }

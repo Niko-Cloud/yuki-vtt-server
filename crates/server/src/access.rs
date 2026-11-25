@@ -121,10 +121,16 @@ impl Credentials {
         }
     }
 
+    /// The DM: their key, or a wifi key they signed in with on the wifi table (which only
+    /// the wifi door lets through).
     pub fn is_owner(&self, state: &AppState) -> bool {
-        self.key
-            .as_deref()
-            .is_some_and(|key| ids::hash(key) == state.config.owner_key_hash)
+        self.key.as_deref().is_some_and(|key| {
+            if crate::lan::is_wifi_secret(key) {
+                state.lan.is_dm_key(key)
+            } else {
+                ids::hash(key) == state.config.owner_key_hash
+            }
+        })
     }
 }
 

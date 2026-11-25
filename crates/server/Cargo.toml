@@ -29,6 +29,7 @@ notify = { version = "8", default-features = false, features = ["macos_fsevent"]
 opener = { version = "0.8", features = ["reveal"] }
 tar = "0.4"
 webp = "0.3"
+netdev = { version = "0.36", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Power"] }

@@ -16,6 +16,7 @@ pub mod events;
 pub mod fog;
 pub mod host;
 pub mod ids;
+pub mod lan;
 pub mod library;
 pub mod limits;
 pub mod maps;
@@ -59,6 +60,7 @@ fn compression() -> CompressionLayer<impl Predicate> {
     CompressionLayer::new().compress_when(predicate)
 }
 
+/// The host as the tunnel reaches it: the website's pages, from anywhere.
 pub fn app(state: AppState) -> Router {
     let origins: Vec<HeaderValue> = state
         .config
@@ -82,7 +84,44 @@ pub fn app(state: AppState) -> Router {
             HeaderName::from_static("x-seat-token"),
         ]);
 
-    let api = Router::new()
+    Router::new()
+        .nest("/api", api())
+        .layer(axum::middleware::from_fn_with_state(
+            limits::Limits::default(),
+            limits::check,
+        ))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(cors)
+        .layer(compression())
+        .layer(axum::middleware::from_fn(lan::tunnel_door))
+        .with_state(state)
+}
+
+/// The host as the wifi reaches it: its own pages, served from this computer, on the DM's
+/// home network. The same routes; no cross-site calls, since the pages are the host's own.
+pub fn wifi_app(state: AppState) -> Router {
+    Router::new()
+        .nest("/api", api())
+        .fallback(|| async {
+            axum::response::Html(
+                "<!doctype html><meta charset=utf-8><title>Yuki</title><p>The wifi table isn't ready on this computer yet.",
+            )
+        })
+        .layer(axum::middleware::from_fn_with_state(
+            limits::Limits::default(),
+            limits::check,
+        ))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(compression())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            lan::wifi_door,
+        ))
+        .with_state(state)
+}
+
+fn api() -> Router<AppState> {
+    Router::new()
         .route("/health", get(|| async { axum::Json(json!({ "ok": true, "app": "yuki-vtt-server", "version": env!("CARGO_PKG_VERSION") })) }))
         .route("/tables", get(tables::list).post(tables::create))
         .route("/tables/{id}", get(play::view).patch(tables::rename).delete(tables::delete))
@@ -180,16 +219,5 @@ pub fn app(state: AppState) -> Router {
         .route("/seat/status", get(requests::status))
         .route("/join/{invite}", get(seats::invite).post(seats::join))
         .route("/join/{invite}/screen", post(seats::join_screen))
-        .route("/seat", get(seats::pull).put(seats::push).delete(seats::leave));
-
-    Router::new()
-        .nest("/api", api)
-        .layer(axum::middleware::from_fn_with_state(
-            limits::Limits::default(),
-            limits::check,
-        ))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(cors)
-        .layer(compression())
-        .with_state(state)
+        .route("/seat", get(seats::pull).put(seats::push).delete(seats::leave))
 }

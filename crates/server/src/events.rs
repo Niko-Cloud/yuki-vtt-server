@@ -5,7 +5,9 @@
 
 use crate::access::{self, Credentials};
 use crate::error::{AppError, Result};
+use crate::lan::Door;
 use crate::state::AppState;
+use axum::Extension;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -124,18 +126,22 @@ pub async fn open(
     Path(table_id): Path<String>,
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
+    Extension(door): Extension<Door>,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response> {
     // WebSockets skip the browser's cross-site check, so the host makes its own: only the
     // paired website's pages may open one. (A program that sends no Origin still needs a pass or a seat.)
+    // The wifi door has checked already that it's the wifi table's own page.
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    if origin.is_some_and(|origin| {
-        !state
-            .config
-            .allowed_origins
-            .iter()
-            .any(|allowed| allowed == origin)
-    }) {
+    if door == Door::Tunnel
+        && origin.is_some_and(|origin| {
+            !state
+                .config
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == origin)
+        })
+    {
         return Err(AppError::forbidden("This website may not use this host"));
     }
     let credentials = Credentials::from(&headers, query.pass);

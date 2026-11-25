@@ -1,0 +1,586 @@
+//! Wifi tables: the host's second way in. Besides the tunnel, the host can listen on the DM's
+//! home network, so phones and a TV in the room play straight to this computer, fast, and go on
+//! playing when the internet drops. Off until the DM turns it on.
+//!
+//! Every request comes through one of two doors, and carries which as a `Door`: the tunnel
+//! (127.0.0.1, where Cloudflare's connection arrives) or the wifi. Keys made for the wifi start
+//! with "w." and only open the wifi door; the website's seat tokens and the DM's real key only
+//! open the tunnel's.
+
+use crate::error::AppError;
+use crate::state::AppState;
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// The wifi's own port, beside the tunnel's 4610.
+pub const PORT: u16 = 4611;
+
+/// Keys and tokens made for the wifi start with this, so each door can tell them apart.
+pub const PREFIX: &str = "w.";
+
+// An old address keeps working this long after the laptop moved to a new one, so the pages
+// that were on it can still ask to move.
+const OLD_ADDRESS_FOR: Duration = Duration::from_secs(60);
+
+// How often the host looks at its address again.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
+
+/// Which way a request came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Door {
+    Tunnel,
+    Wifi,
+}
+
+/// A wifi key or token: 32 random bytes, behind the prefix.
+pub fn secret() -> String {
+    let bytes: [u8; 32] = rand::random();
+    format!("{PREFIX}{}", hex::encode(bytes))
+}
+
+pub fn is_wifi_secret(secret: &str) -> bool {
+    secret.starts_with(PREFIX)
+}
+
+// The keys a request brings: a seat token, and the DM's key.
+fn secrets(request: &Request) -> [Option<&str>; 2] {
+    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok());
+    [
+        header("x-seat-token"),
+        header("authorization").and_then(|v| v.strip_prefix("Bearer ")),
+    ]
+}
+
+fn refused(status: StatusCode, message: &str) -> Response {
+    AppError::new(status, message).into_response()
+}
+
+// A path's parts after "/api", for matching routes by shape.
+fn parts(path: &str) -> Vec<&str> {
+    path.trim_start_matches("/api")
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+// What a wifi page may never reach, whoever it is: the host's own business (making and
+// deleting tables, the invite, the library folder on this computer's screen), joins and saves
+// the website signs, and what only the tunnel does.
+fn wifi_refuses(method: &Method, path: &str) -> bool {
+    let p = parts(path);
+    matches!(
+        (method, p.as_slice()),
+        (&Method::POST, ["tables"])
+            | (&Method::DELETE, ["tables", _])
+            | (&Method::POST, ["tables", _, "invite"])
+            | (&Method::POST, ["tables", _, "library", "open"])
+            | (_, ["join", ..])
+            | (&Method::PUT, ["seat"])
+            | (_, ["lan", "pass"])
+            | (_, ["lan", "where"])
+    )
+}
+
+// The wifi's own routes: only `pass` and `where` are asked through the tunnel.
+fn tunnel_refuses(path: &str) -> bool {
+    matches!(parts(path).as_slice(), ["lan", rest @ ..] if !matches!(rest, ["pass"] | ["where"]))
+}
+
+/// The tunnel's door: wifi keys don't open it.
+pub async fn tunnel_door(mut request: Request, next: Next) -> Response {
+    if secrets(&request).into_iter().flatten().any(is_wifi_secret) {
+        return refused(
+            StatusCode::UNAUTHORIZED,
+            "That key only works on the DM's wifi table",
+        );
+    }
+    if tunnel_refuses(request.uri().path()) {
+        return refused(StatusCode::NOT_FOUND, "Only on the DM's wifi table");
+    }
+    request.extensions_mut().insert(Door::Tunnel);
+    next.run(request).await
+}
+
+/// The wifi's door: only the table's own page, at the wifi's own address, with wifi keys.
+pub async fn wifi_door(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let host = request
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    // A page on another site that points its own name at this address (DNS rebinding) sends
+    // its own name here, and is turned away.
+    if !state.lan.accepts_host(host) {
+        tracing::warn!("wifi request for another address refused: {host:?}");
+        return refused(
+            StatusCode::MISDIRECTED_REQUEST,
+            "The table didn't accept this. Reload the page",
+        );
+    }
+    let origin = request
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok());
+    if origin.is_some_and(|origin| origin != format!("http://{host}")) {
+        tracing::warn!("wifi request from another page refused: {origin:?}");
+        return refused(
+            StatusCode::FORBIDDEN,
+            "The table didn't accept this. Reload the page",
+        );
+    }
+    if secrets(&request)
+        .into_iter()
+        .flatten()
+        .any(|secret| !is_wifi_secret(secret))
+    {
+        return refused(
+            StatusCode::UNAUTHORIZED,
+            "That key only works through the website",
+        );
+    }
+    if wifi_refuses(request.method(), request.uri().path()) {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "That's done on the DM's laptop, not on the wifi table",
+        );
+    }
+    request.extensions_mut().insert(Door::Wifi);
+    next.run(request).await
+}
+
+/// What the host keeps about the wifi while it runs.
+#[derive(Clone, Default)]
+pub struct Lan {
+    inner: Arc<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    // Where the wifi listens now; none while it's off.
+    address: Mutex<Option<SocketAddr>>,
+    // The address it moved away from, and until when that one still works.
+    old: Mutex<Option<(SocketAddr, Instant)>>,
+    // The hashes of the DM's wifi keys. Only in memory: turning the wifi off, or quitting,
+    // ends them all.
+    dm_keys: Mutex<HashSet<String>>,
+    // One-time codes for the DM's sign-in and moves, by hash, with when they stop working.
+    codes: Mutex<HashMap<String, Instant>>,
+    // This host's address on the internet, as the website last saw it.
+    public_ip: Mutex<Option<IpAddr>>,
+    // A random id made once per data folder, so a page looking for the host after it moved
+    // finds this one and not another host on the same wifi.
+    install_id: Mutex<String>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Lan {
+    /// Where the wifi listens now.
+    pub fn address(&self) -> Option<SocketAddr> {
+        *locked(&self.inner.address)
+    }
+
+    /// The addresses a wifi request may name in its `Host`: the current one, and the old one
+    /// for a minute after a move.
+    pub fn accepts_host(&self, host: &str) -> bool {
+        let current = self.address().is_some_and(|a| a.to_string() == host);
+        let old = locked(&self.inner.old)
+            .is_some_and(|(a, until)| until > Instant::now() && a.to_string() == host);
+        current || old
+    }
+
+    /// Where the wifi listens now: set by the listener as it opens and moves (and by tests).
+    pub fn set_address(&self, address: Option<SocketAddr>) {
+        let mut current = locked(&self.inner.address);
+        if let Some(before) = *current
+            && Some(before) != address
+        {
+            *locked(&self.inner.old) = Some((before, Instant::now() + OLD_ADDRESS_FOR));
+        }
+        *current = address;
+    }
+
+    /// Turning the wifi off forgets where it was and ends the DM's wifi keys.
+    pub fn forget(&self) {
+        *locked(&self.inner.address) = None;
+        *locked(&self.inner.old) = None;
+        locked(&self.inner.dm_keys).clear();
+        locked(&self.inner.codes).clear();
+    }
+
+    pub fn install_id(&self) -> String {
+        locked(&self.inner.install_id).clone()
+    }
+
+    pub fn set_install_id(&self, id: String) {
+        *locked(&self.inner.install_id) = id;
+    }
+
+    pub fn public_ip(&self) -> Option<IpAddr> {
+        *locked(&self.inner.public_ip)
+    }
+
+    pub fn set_public_ip(&self, ip: Option<IpAddr>) {
+        *locked(&self.inner.public_ip) = ip;
+    }
+
+    /// A one-time code, good for a minute, for the DM's sign-in or a move.
+    pub fn code(&self) -> String {
+        let code = crate::ids::secret();
+        let mut codes = locked(&self.inner.codes);
+        let now = Instant::now();
+        codes.retain(|_, until| *until > now);
+        codes.insert(crate::ids::hash(&code), now + Duration::from_secs(60));
+        code
+    }
+
+    /// Uses up a code; false when it's unknown or ran out.
+    pub fn use_code(&self, code: &str) -> bool {
+        locked(&self.inner.codes)
+            .remove(&crate::ids::hash(code))
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    /// A new wifi key for the DM.
+    pub fn dm_key(&self) -> String {
+        let key = secret();
+        locked(&self.inner.dm_keys).insert(crate::ids::hash(&key));
+        key
+    }
+
+    pub fn is_dm_key(&self, key: &str) -> bool {
+        locked(&self.inner.dm_keys).contains(&crate::ids::hash(key))
+    }
+
+    pub fn end_dm_key(&self, key: &str) {
+        locked(&self.inner.dm_keys).remove(&crate::ids::hash(key));
+    }
+}
+
+/// A network the laptop is on, as the window offers it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Network {
+    /// The adapter's own name (`wlan0`, or a GUID on Windows).
+    pub adapter: String,
+    /// What people see: "Wifi" or "Cable", with the adapter's friendly name where there is one.
+    pub label: String,
+    pub wireless: bool,
+    pub address: Ipv4Addr,
+    /// The address range, like "192.168.1.0/24": with the adapter, how the host remembers a
+    /// network.
+    pub range: String,
+}
+
+/// An adapter as the system lists it, before choosing.
+#[derive(Debug, Clone)]
+pub struct Adapter {
+    pub name: String,
+    pub friendly: Option<String>,
+    pub wireless: bool,
+    pub wired: bool,
+    pub up: bool,
+    pub addresses: Vec<(Ipv4Addr, u8)>,
+}
+
+// Names of VPNs and virtual networks, which phones in the room can't reach.
+const VIRTUAL: [&str; 14] = [
+    "tun",
+    "tap",
+    "wg",
+    "utun",
+    "tailscale",
+    "zt",
+    "docker",
+    "br-",
+    "virbr",
+    "veth",
+    "vmnet",
+    "vboxnet",
+    "vethernet",
+    "lo",
+];
+
+fn is_virtual(name: &str) -> bool {
+    let name = name.to_lowercase();
+    VIRTUAL.iter().any(|v| name.starts_with(v))
+}
+
+/// Home-network addresses: 10.x, 172.16 to 172.31, 192.168.
+pub fn is_private(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+}
+
+/// The networks phones could reach this laptop on: private addresses on wifi or wired
+/// adapters that are up, never VPNs or virtual ones. Wifi first.
+pub fn usable(adapters: Vec<Adapter>) -> Vec<Network> {
+    let mut found: Vec<Network> = adapters
+        .into_iter()
+        .filter(|a| a.up && (a.wireless || a.wired))
+        .filter(|a| !is_virtual(&a.name) && !a.friendly.as_deref().is_some_and(is_virtual))
+        .flat_map(|a| {
+            let kind = if a.wireless { "Wifi" } else { "Cable" };
+            let label = match &a.friendly {
+                Some(friendly) if friendly != kind => format!("{kind} ({friendly})"),
+                _ => kind.to_string(),
+            };
+            a.addresses
+                .into_iter()
+                .filter(|(ip, _)| is_private(*ip))
+                .map(move |(ip, prefix)| Network {
+                    adapter: a.name.clone(),
+                    label: label.clone(),
+                    wireless: a.wireless,
+                    address: ip,
+                    range: range(ip, prefix),
+                })
+        })
+        .collect();
+    found.sort_by_key(|n| !n.wireless);
+    found
+}
+
+fn range(ip: Ipv4Addr, prefix: u8) -> String {
+    let prefix = prefix.min(32);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    format!("{}/{prefix}", Ipv4Addr::from(u32::from(ip) & mask))
+}
+
+/// The adapters on this computer right now.
+pub fn adapters() -> Vec<Adapter> {
+    netdev::get_interfaces()
+        .into_iter()
+        .map(|i| Adapter {
+            wireless: i.if_type == netdev::interface::InterfaceType::Wireless80211,
+            wired: matches!(
+                i.if_type,
+                netdev::interface::InterfaceType::Ethernet
+                    | netdev::interface::InterfaceType::FastEthernetT
+                    | netdev::interface::InterfaceType::FastEthernetFx
+                    | netdev::interface::InterfaceType::GigabitEthernet
+            ),
+            up: i.is_up() && !i.is_loopback(),
+            addresses: i.ipv4.iter().map(|n| (n.addr(), n.prefix_len())).collect(),
+            friendly: i.friendly_name.clone(),
+            name: i.name,
+        })
+        .collect()
+}
+
+/// The networks phones could reach this laptop on, now.
+pub fn networks() -> Vec<Network> {
+    usable(adapters())
+}
+
+/// The address an adapter has now, when it's still one phones could reach.
+fn address_of(adapter: &str) -> Option<Ipv4Addr> {
+    networks()
+        .into_iter()
+        .find(|n| n.adapter == adapter)
+        .map(|n| n.address)
+}
+
+/// The wifi listener while it's on. It follows the adapter's address: when the address
+/// changes, it opens on the new one first and then closes the old.
+pub struct Listener {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+    lan: Lan,
+}
+
+impl Listener {
+    /// Opens the wifi door on an adapter. Fails at once when the address can't be listened on
+    /// (taken, or gone already), so the window can say so.
+    pub async fn open(state: AppState, adapter: String, port: u16) -> Result<Self, String> {
+        let ip = address_of(&adapter).ok_or("That network isn't there any more")?;
+        let first = serve(state.clone(), SocketAddr::from((ip, port))).await?;
+        state.lan.set_address(Some(first.address));
+        let (stop, mut stopped) = watch::channel(false);
+        let lan = state.lan.clone();
+        let task = tokio::spawn(async move {
+            let mut current = Some(first);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(LOOK_EVERY) => {}
+                    _ = stopped.changed() => break,
+                }
+                let now = address_of(&adapter);
+                if now.map(IpAddr::V4) == current.as_ref().map(|s| s.address.ip()) {
+                    continue;
+                }
+                let Some(ip) = now else {
+                    // The laptop left the network: the old address is dead.
+                    if let Some(old) = current.take() {
+                        tracing::info!("the wifi address {} went away", old.address);
+                        old.close();
+                    }
+                    state.lan.set_address(None);
+                    continue;
+                };
+                match serve(state.clone(), SocketAddr::from((ip, port))).await {
+                    Ok(new) => {
+                        tracing::info!("the wifi moved to {}", new.address);
+                        state.lan.set_address(Some(new.address));
+                        if let Some(old) = current.replace(new) {
+                            old.close();
+                        }
+                    }
+                    // Not ready yet: tried again on the next look.
+                    Err(error) => tracing::warn!("{error}"),
+                }
+            }
+            if let Some(last) = current {
+                last.close();
+            }
+        });
+        Ok(Self { stop, task, lan })
+    }
+
+    /// Closes the wifi door and ends every wifi key the DM holds.
+    pub async fn close(self) {
+        let _ = self.stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.task).await;
+        self.lan.forget();
+    }
+}
+
+// One open listener on one address.
+struct Served {
+    address: SocketAddr,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Served {
+    fn close(self) {
+        let _ = self.stop.send(());
+    }
+}
+
+async fn serve(state: AppState, address: SocketAddr) -> Result<Served, String> {
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("Couldn't open the wifi table on {address}: {error}"))?;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let router = crate::wifi_app(state);
+    tokio::spawn(async move {
+        let served = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await;
+        if let Err(error) = served {
+            tracing::warn!("the wifi table on {address} stopped: {error}");
+        }
+    });
+    tracing::info!("wifi table on http://{address}");
+    Ok(Served { address, stop })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(name: &str, wireless: bool, ip: [u8; 4], prefix: u8) -> Adapter {
+        Adapter {
+            name: name.into(),
+            friendly: None,
+            wireless,
+            wired: !wireless,
+            up: true,
+            addresses: vec![(Ipv4Addr::from(ip), prefix)],
+        }
+    }
+
+    #[test]
+    fn offers_home_networks_wifi_first_and_never_vpns() {
+        let found = usable(vec![
+            adapter("enp3s0", false, [192, 168, 1, 20], 24),
+            adapter("wlan0", true, [192, 168, 1, 150], 24),
+            adapter("tailscale0", false, [100, 64, 0, 3], 10),
+            adapter("wg0", false, [10, 8, 0, 2], 24),
+            adapter("docker0", false, [172, 17, 0, 1], 16),
+            adapter("br-5b4d1c266c66", false, [172, 18, 0, 1], 16),
+            adapter("eth1", false, [8, 8, 4, 4], 24),
+        ]);
+        let names: Vec<&str> = found.iter().map(|n| n.adapter.as_str()).collect();
+        assert_eq!(names, ["wlan0", "enp3s0"]);
+        assert_eq!(found[0].label, "Wifi");
+        assert_eq!(found[0].range, "192.168.1.0/24");
+        assert_eq!(found[1].label, "Cable");
+    }
+
+    #[test]
+    fn leaves_out_adapters_that_are_down_or_neither_wifi_nor_cable() {
+        let mut down = adapter("wlan0", true, [192, 168, 1, 150], 24);
+        down.up = false;
+        let mut other = adapter("ppp0", false, [10, 0, 0, 2], 32);
+        other.wired = false;
+        assert!(usable(vec![down, other]).is_empty());
+    }
+
+    #[test]
+    fn names_windows_adapters_by_their_friendly_name() {
+        let mut wifi = adapter(
+            "{6B29FC40-CA47-1067-B31D-00DD010662DA}",
+            true,
+            [10, 0, 0, 5],
+            8,
+        );
+        wifi.friendly = Some("Wi-Fi 2".into());
+        let mut hyperv = adapter("{0000}", false, [172, 20, 0, 1], 20);
+        hyperv.friendly = Some("vEthernet (WSL)".into());
+        let found = usable(vec![wifi, hyperv]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "Wifi (Wi-Fi 2)");
+        assert_eq!(found[0].range, "10.0.0.0/8");
+    }
+
+    #[test]
+    fn keeps_the_old_address_working_for_a_minute_after_a_move() {
+        let lan = Lan::default();
+        lan.set_address(Some("192.168.1.23:4611".parse().unwrap()));
+        assert!(lan.accepts_host("192.168.1.23:4611"));
+        lan.set_address(Some("192.168.1.40:4611".parse().unwrap()));
+        assert!(lan.accepts_host("192.168.1.40:4611"));
+        assert!(lan.accepts_host("192.168.1.23:4611"));
+        assert!(!lan.accepts_host("192.168.1.99:4611"));
+        lan.forget();
+        assert!(!lan.accepts_host("192.168.1.40:4611"));
+        assert!(!lan.accepts_host("192.168.1.23:4611"));
+    }
+
+    #[test]
+    fn codes_work_once_and_dm_keys_end_with_the_wifi() {
+        let lan = Lan::default();
+        let code = lan.code();
+        assert!(lan.use_code(&code));
+        assert!(!lan.use_code(&code));
+        assert!(!lan.use_code("made-up"));
+        let key = lan.dm_key();
+        assert!(is_wifi_secret(&key));
+        assert!(lan.is_dm_key(&key));
+        lan.forget();
+        assert!(!lan.is_dm_key(&key));
+    }
+}
