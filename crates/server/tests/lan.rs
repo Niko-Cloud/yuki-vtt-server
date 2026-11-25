@@ -815,3 +815,80 @@ mod offline {
         assert_eq!(listed["seats"].as_array().unwrap().len(), 0);
     }
 }
+
+mod own_changes {
+    use super::*;
+    use serde_json::json;
+    use yuki_vtt_server::lan;
+
+    #[tokio::test]
+    async fn on_the_wifi_a_player_changes_their_own_hit_points_and_the_dm_hears() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        // A character with its numbers as facts, as the website signs it.
+        let mut snapshot = json!({
+            "playerId": "user-1",
+            "issuedAt": issued_now(),
+            "tableId": t.id,
+            "summary": { "name": "Tam", "classes": "Fighter 3", "armorClass": 15, "initiative": 2, "maxHitPoints": 28, "edition": "2014" },
+            "character": { "name": "Tam", "state": { "currentHitPoints": null, "temporaryHitPoints": 0, "conditions": [] } },
+            "facts": [
+                { "key": "hp", "label": "HP", "value": "28/28" },
+                { "key": "conditions", "label": "Conditions", "value": "none" },
+            ],
+        });
+        snapshot["tableId"] = json!(t.id);
+        let (_, sat) = call(
+            &app,
+            As::Nobody,
+            "POST",
+            &format!("/join/{}", t.invite),
+            Some(sign(&snapshot.to_string())),
+        )
+        .await;
+        let seat = sat["seatId"].as_str().unwrap().to_string();
+        let website_token = sat["seatToken"].as_str().unwrap().to_string();
+        let (other, _) = join(&app, &t.invite, "Wren", "user-2").await;
+        let token = lan::give_token(&state.db(), &t.id, &seat).unwrap();
+        let change = |seat: &str| format!("/tables/{}/seats/{seat}/change", t.id);
+
+        let (status, member) = wifi_call(
+            &wifi,
+            "POST",
+            &change(&seat),
+            &[("x-seat-token", &token)],
+            Some(json!({ "kind": "damage", "amount": 5 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{member}");
+        assert_eq!(member["hitPoints"]["current"], 23);
+        // The website's sheet picks it up from the seat.
+        let (_, pulled) = call(&app, As::Seat(&website_token), "GET", "/seat", None).await;
+        assert_eq!(pulled["state"]["currentHitPoints"], 23);
+        // The DM's log says so, as for a save from the sheet.
+        let (_, view) = call(&app, As::Dm, "GET", &format!("/tables/{}", t.id), None).await;
+        let log = view["log"].to_string();
+        assert!(log.contains("28/28") && log.contains("23/28"), "{log}");
+
+        // Not someone else's seat, and not through the tunnel.
+        let (status, _) = wifi_call(
+            &wifi,
+            "POST",
+            &change(&other),
+            &[("x-seat-token", &token)],
+            Some(json!({ "kind": "damage", "amount": 5 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(
+            &app,
+            As::Seat(&website_token),
+            "POST",
+            &change(&seat),
+            Some(json!({ "kind": "damage", "amount": 5 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+}
