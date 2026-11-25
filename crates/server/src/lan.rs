@@ -9,10 +9,14 @@
 
 use crate::error::AppError;
 use crate::state::AppState;
+use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -38,6 +42,68 @@ const LOOK_EVERY: Duration = Duration::from_secs(3);
 pub enum Door {
     Tunnel,
     Wifi,
+}
+
+// A phone's wifi token ends after a month without use.
+const TOKEN_LASTS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+// Its last use is written down at most this often, not on every request.
+const NOTE_USE_EVERY_MS: i64 = 60 * 60 * 1000;
+
+/// The seat a token holds, and its table: a website seat token, or a phone's wifi token while
+/// it still works. The doors decide which kind may come in which way.
+pub fn seat_of(db: &Connection, token: &str) -> rusqlite::Result<Option<(String, String)>> {
+    let hash = crate::ids::hash(token);
+    if !is_wifi_secret(token) {
+        return db
+            .query_row(
+                "SELECT id, table_id FROM seats WHERE token_hash = ?1",
+                [&hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional();
+    }
+    let found: Option<(String, String, i64)> = db
+        .query_row(
+            "SELECT seat_id, table_id, used_at FROM lan_tokens WHERE token_hash = ?1",
+            [&hash],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let now = crate::ids::now();
+    match found {
+        Some((seat, table, used)) if now - used < TOKEN_LASTS_MS => {
+            if now - used > NOTE_USE_EVERY_MS {
+                db.execute(
+                    "UPDATE lan_tokens SET used_at = ?2 WHERE token_hash = ?1",
+                    params![hash, now],
+                )?;
+            }
+            Ok(Some((seat, table)))
+        }
+        Some(_) => {
+            db.execute("DELETE FROM lan_tokens WHERE token_hash = ?1", [&hash])?;
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+/// A new wifi token for a seat, for one phone. Answers the token; only its hash is kept.
+pub fn give_token(db: &Connection, table_id: &str, seat_id: &str) -> rusqlite::Result<String> {
+    let token = secret();
+    let now = crate::ids::now();
+    db.execute(
+        "INSERT INTO lan_tokens (token_hash, seat_id, table_id, created_at, used_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+        params![crate::ids::hash(&token), seat_id, table_id, now],
+    )?;
+    Ok(token)
+}
+
+/// Ends every phone's wifi token and the DM's wifi keys: for a night that went wrong. Phones
+/// get back in by scanning the table's code again.
+pub fn sign_everyone_out(state: &AppState) -> rusqlite::Result<usize> {
+    state.lan.end_dm_keys();
+    state.db().execute("DELETE FROM lan_tokens", [])
 }
 
 /// A wifi key or token: 32 random bytes, behind the prefix.
@@ -158,6 +224,37 @@ pub async fn wifi_door(
     }
     request.extensions_mut().insert(Door::Wifi);
     next.run(request).await
+}
+
+#[derive(Deserialize)]
+pub struct Code {
+    code: String,
+}
+
+/// `POST /api/lan/dm`: the DM's browser swaps the one-time code from the window ("Open the
+/// table") for a wifi key. It runs the game on the wifi, and ends with the wifi.
+pub async fn dm_sign_in(
+    State(state): State<AppState>,
+    Json(body): Json<Code>,
+) -> crate::error::Result<Json<Value>> {
+    if !state.lan.use_code(&body.code) {
+        return Err(AppError::new(
+            StatusCode::UNAUTHORIZED,
+            "That link ran out: press Open the table again on the DM's laptop",
+        ));
+    }
+    Ok(Json(json!({ "key": state.lan.dm_key() })))
+}
+
+/// `DELETE /api/lan/dm`: the DM signs out of the wifi table.
+pub async fn dm_sign_out(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> StatusCode {
+    if let Some(key) = crate::access::Credentials::from(&headers, None).key {
+        state.lan.end_dm_key(&key);
+    }
+    StatusCode::NO_CONTENT
 }
 
 /// What the host keeps about the wifi while it runs.
@@ -281,6 +378,10 @@ impl Lan {
 
     pub fn end_dm_key(&self, key: &str) {
         locked(&self.inner.dm_keys).remove(&crate::ids::hash(key));
+    }
+
+    pub fn end_dm_keys(&self) {
+        locked(&self.inner.dm_keys).clear();
     }
 }
 

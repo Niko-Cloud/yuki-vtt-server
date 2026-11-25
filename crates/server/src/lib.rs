@@ -217,4 +217,6 @@ fn api() -> Router<AppState> {
         .route("/join/{invite}", get(seats::invite).post(seats::join))
         .route("/join/{invite}/screen", post(seats::join_screen))
         .route("/seat", get(seats::pull).put(seats::push).delete(seats::leave))
+        // The wifi table's own: the DM's sign-in with the window's code.
+        .route("/lan/dm", post(lan::dm_sign_in).delete(lan::dm_sign_out))
 }

@@ -226,15 +226,10 @@ pub async fn seat_pass(
     let token = credentials(&headers)
         .seat
         .ok_or_else(|| AppError::not_found(format!("No table with id {id}")))?;
-    let seat: Option<String> = state
-        .db()
-        .query_row(
-            "SELECT id FROM seats WHERE table_id = ?1 AND token_hash = ?2",
-            [&id, &ids::hash(&token)],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let seat = seat.ok_or_else(|| AppError::not_found(format!("No table with id {id}")))?;
+    let seat = crate::lan::seat_of(&state.db(), &token)?
+        .filter(|(_, table)| *table == id)
+        .map(|(seat, _)| seat)
+        .ok_or_else(|| AppError::not_found(format!("No table with id {id}")))?;
     let (pass, expires) = access::media_pass(&state, &id, Some(&seat));
     Ok(Json(json!({
         "pass": pass,

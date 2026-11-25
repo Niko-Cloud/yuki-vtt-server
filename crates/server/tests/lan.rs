@@ -288,3 +288,166 @@ mod pack {
         assert!(!Path::new(&dir.join("assets/app-3c4d.js")).exists());
     }
 }
+
+mod keys {
+    use super::*;
+    use serde_json::json;
+    use yuki_vtt_server::lan;
+
+    #[tokio::test]
+    async fn a_phones_wifi_token_holds_its_seat_on_the_wifi_only() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (seat, website_token) = join(&app, &t.invite, "Mira", "user-2").await;
+        let token = lan::give_token(&state.db(), &t.id, &seat).unwrap();
+        assert!(token.starts_with("w."));
+        let path = format!("/tables/{}", t.id);
+        let (status, view) =
+            wifi_call(&wifi, "GET", &path, &[("x-seat-token", &token)], None).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["you"]["role"], "player");
+        // The website's token goes on working through the tunnel.
+        let (status, _) = call(&app, As::Seat(&website_token), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        // The phone can get a media pass, and its seat's status.
+        let (status, _) = wifi_call(
+            &wifi,
+            "POST",
+            &format!("/tables/{}/seat-pass", t.id),
+            &[("x-seat-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, status) = wifi_call(
+            &wifi,
+            "GET",
+            "/seat/status",
+            &[("x-seat-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(status["status"], "seated");
+        // Another table's id gets nothing.
+        let other = table(&app).await;
+        let (status, _) = wifi_call(
+            &wifi,
+            "GET",
+            &format!("/tables/{}", other.id),
+            &[("x-seat-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn wifi_tokens_end_with_their_seat_after_a_month_or_when_everyone_is_signed_out() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let path = format!("/tables/{}", t.id);
+        let (seat, _) = join(&app, &t.invite, "Mira", "user-2").await;
+
+        let unused = lan::give_token(&state.db(), &t.id, &seat).unwrap();
+        state
+            .db()
+            .execute("UPDATE lan_tokens SET used_at = 0", [])
+            .unwrap();
+        let (status, _) = wifi_call(&wifi, "GET", &path, &[("x-seat-token", &unused)], None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let token = lan::give_token(&state.db(), &t.id, &seat).unwrap();
+        lan::sign_everyone_out(&state).unwrap();
+        let (status, _) = wifi_call(&wifi, "GET", &path, &[("x-seat-token", &token)], None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let token = lan::give_token(&state.db(), &t.id, &seat).unwrap();
+        let (status, _) = call(
+            &app,
+            As::Dm,
+            "DELETE",
+            &format!("/tables/{}/seats/{seat}", t.id),
+            None,
+        )
+        .await;
+        assert!(status.is_success());
+        let (status, _) = wifi_call(&wifi, "GET", &path, &[("x-seat-token", &token)], None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let left: i64 = state
+            .db()
+            .query_row("SELECT COUNT(*) FROM lan_tokens", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn the_dm_signs_in_on_the_wifi_with_the_windows_one_time_code() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let code = state.lan.code();
+        let (status, signed) =
+            wifi_call(&wifi, "POST", "/lan/dm", &[], Some(json!({ "code": code }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let key = signed["key"].as_str().unwrap().to_string();
+        let bearer = format!("Bearer {key}");
+        let path = format!("/tables/{}", t.id);
+        let (status, view) =
+            wifi_call(&wifi, "GET", &path, &[("authorization", &bearer)], None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["you"]["role"], "dm");
+        // It runs the game: renaming the table is fine, deleting it isn't, on the wifi.
+        let (status, _) = wifi_call(
+            &wifi,
+            "PATCH",
+            &path,
+            &[("authorization", &bearer)],
+            Some(json!({ "name": "Renamed on the wifi" })),
+        )
+        .await;
+        assert!(status.is_success(), "{status}");
+        let (status, _) =
+            wifi_call(&wifi, "DELETE", &path, &[("authorization", &bearer)], None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // The code works once; the key never through the tunnel; and it ends with the wifi.
+        let (status, _) =
+            wifi_call(&wifi, "POST", "/lan/dm", &[], Some(json!({ "code": code }))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(&app, As::Nobody, "GET", "/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        state.lan.forget();
+        let _ = wifi_of(&state);
+        let (status, _) = wifi_call(&wifi, "GET", &path, &[("authorization", &bearer)], None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_dm_signs_out_of_the_wifi() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let key = state.lan.dm_key();
+        let bearer = format!("Bearer {key}");
+        let (status, _) = wifi_call(
+            &wifi,
+            "DELETE",
+            "/lan/dm",
+            &[("authorization", &bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = wifi_call(
+            &wifi,
+            "GET",
+            &format!("/tables/{}", t.id),
+            &[("authorization", &bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}

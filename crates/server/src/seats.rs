@@ -233,13 +233,17 @@ impl<S: Send + Sync> FromRequestParts<S> for SeatToken {
 }
 
 fn by_token(db: &Connection, token: &str) -> Result<(String, String, Snapshot, i64)> {
-    let row: Option<(String, String, String, i64)> = db
-        .query_row(
-            "SELECT id, table_id, snapshot, updated_at FROM seats WHERE token_hash = ?1",
-            [ids::hash(token)],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
+    let seat = crate::lan::seat_of(db, token)?.map(|(seat, _)| seat);
+    let row: Option<(String, String, String, i64)> = match seat {
+        Some(seat) => db
+            .query_row(
+                "SELECT id, table_id, snapshot, updated_at FROM seats WHERE id = ?1",
+                [seat],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?,
+        None => None,
+    };
     let (seat, table, text, updated) =
         row.ok_or_else(|| AppError::not_found("That seat is gone: the DM may have removed it"))?;
     Ok((seat, table, serde_json::from_str(&text)?, updated))

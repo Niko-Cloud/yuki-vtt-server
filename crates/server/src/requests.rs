@@ -197,12 +197,7 @@ pub async fn status(
 ) -> Result<Json<Value>> {
     let db = state.db();
     let hash = ids::hash(&token);
-    let seated: i64 = db.query_row(
-        "SELECT COUNT(*) FROM seats WHERE token_hash = ?1",
-        [&hash],
-        |row| row.get(0),
-    )?;
-    if seated > 0 {
+    if crate::lan::seat_of(&db, &token)?.is_some() {
         return Ok(Json(json!({ "status": "seated" })));
     }
     let waiting: i64 = db.query_row(

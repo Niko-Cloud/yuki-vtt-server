@@ -173,6 +173,18 @@ const STEPS: &[&str] = &[
     r#"
     ALTER TABLE assets ADD COLUMN grid TEXT;
 "#,
+    // Phones on the wifi table hold their own token for a seat, beside the website's one:
+    // only its hash, and when it was last used (one unused for a month ends).
+    r#"
+    CREATE TABLE lan_tokens (
+        token_hash TEXT PRIMARY KEY,
+        seat_id TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+        table_id TEXT NOT NULL REFERENCES tables(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        used_at INTEGER NOT NULL
+    );
+    CREATE INDEX lan_tokens_by_seat ON lan_tokens(seat_id);
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
