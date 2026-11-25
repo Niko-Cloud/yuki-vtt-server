@@ -52,6 +52,8 @@ function draw(status) {
       'come slowly. A wired connection or a quieter network helps.'
     : '';
 
+  drawWifi(status);
+
   $('waiting-card').hidden = status.requests.length === 0;
   $('waiting').replaceChildren(
     ...status.requests.map((request) => {
@@ -62,7 +64,7 @@ function draw(status) {
       name.textContent = request.name;
       const what = document.createElement('span');
       what.className = 'muted';
-      what.textContent = ` ${request.classes || 'No class yet'} · ${request.table}${request.account ? '' : ' · guest'}`;
+      what.textContent = ` ${request.classes || 'No class yet'} · ${request.table}${request.account ? '' : ' · guest'}${request.wifi ? ' · on the wifi' : ''}`;
       who.append(name, what);
       const buttons = document.createElement('span');
       buttons.className = 'row';
@@ -121,6 +123,116 @@ function draw(status) {
     ? 'Closing this window keeps the app in the tray. Quit from the tray menu.'
     : 'This system shows no tray icon, so closing this window only minimizes it.';
   $('version').textContent = `Version ${status.version} · ${status.dataFolder}`;
+}
+
+// What the computer's firewall will do about phones, in plain words, with the command to
+// copy where there is one.
+function firewallLines(firewall) {
+  const box = document.createDocumentFragment();
+  const line = (text) => {
+    const p = document.createElement('p');
+    p.textContent = text;
+    box.append(p);
+  };
+  const command = (text) => {
+    const code = document.createElement('code');
+    code.textContent = text;
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'link';
+    copy.textContent = 'Copy';
+    copy.addEventListener('click', () => navigator.clipboard?.writeText(text));
+    box.append(code, copy);
+  };
+  if (firewall?.kind === 'linux') {
+    line(
+      'This computer has a firewall that may stop phones from joining. Open a terminal, paste ' +
+        'this and press Enter, once:',
+    );
+    command(firewall.commands[0]);
+    line('No terminal at hand? This one asks for your password in a window:');
+    command(firewall.commands[1]);
+  } else if (firewall?.kind === 'windows') {
+    line(
+      firewall.public
+        ? "Windows thinks this is a public wifi, so phones can't join. If this is your home " +
+            "wifi, set it to Private in Settings. Don't do that on a cafe or hotel wifi."
+        : 'Windows may ask if Yuki can use your network. Tick Private networks and press Allow.',
+    );
+  } else if (firewall?.kind === 'mac') {
+    line('macOS may ask to allow incoming connections. Choose Allow.');
+  }
+  return box;
+}
+
+function options(select, items, chosen) {
+  const before = [...select.options].map((o) => `${o.value}|${o.textContent}`).join();
+  const after = items.map(([value, label]) => `${value}|${label}`).join();
+  if (before !== after) {
+    select.replaceChildren(
+      ...items.map(([value, label]) => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        return option;
+      }),
+    );
+  }
+  if (chosen != null && document.activeElement !== select) select.value = chosen;
+}
+
+function drawWifi(status) {
+  const wifi = status.wifi;
+  $('wifi-card').hidden = !status.hosting;
+  if (!status.hosting) return;
+  const toggle = $('wifi-toggle');
+  toggle.textContent = wifi.on ? 'Turn off' : 'Turn on';
+  toggle.classList.toggle('is-on', wifi.on);
+  toggle.disabled = busy || (!wifi.on && (!wifi.network || !wifi.table));
+  $('wifi-about').hidden = wifi.on;
+
+  const many = wifi.networks.length > 1 && !wifi.on;
+  $('wifi-network-row').hidden = !many;
+  options(
+    $('wifi-network'),
+    [['', 'Pick one'], ...wifi.networks.map((n) => [n.adapter, `${n.label}, ${n.address}`])],
+    wifi.network?.adapter ?? '',
+  );
+  $('wifi-table-row').hidden = status.tables.length < 2;
+  options(
+    $('wifi-table'),
+    status.tables.map((t) => [t.id, t.name]),
+    wifi.table?.id,
+  );
+  $('wifi-public').hidden = !(wifi.firewall?.kind === 'windows' && wifi.firewall.public);
+
+  $('wifi-open').hidden = !wifi.on;
+  if (!wifi.on) return;
+  if ($('room-code').dataset.made !== wifi.roomCode) {
+    $('room-code').innerHTML = wifi.roomCode ?? '';
+    $('room-code').dataset.made = wifi.roomCode ?? '';
+    $('tv-code').innerHTML = wifi.tvCode ?? '';
+  }
+  $('tv-address').textContent = wifi.address ?? '';
+  const names = (list) => (list.length ? list.join(', ') : 'nobody yet');
+  $('wifi-who').textContent =
+    `On the wifi: ${names(wifi.onWifi)}. Over the internet: ${names(wifi.onInternet)}.`;
+  $('wifi-nobody').hidden = !wifi.nobodyYet;
+  if (wifi.nobodyYet) {
+    $('wifi-nobody').querySelector('.firewall-lines').replaceChildren(firewallLines(wifi.firewall));
+  }
+}
+
+function turnWifiOn() {
+  const wifi = latest?.wifi;
+  if (!wifi?.network) return;
+  if (!wifi.asks) {
+    run('wifi_on', { adapter: wifi.network.adapter, atHome: false });
+    return;
+  }
+  $('wifi-home').checked = false;
+  $('wifi-notice').querySelector('.firewall-lines').replaceChildren(firewallLines(wifi.firewall));
+  $('wifi-notice').showModal();
 }
 
 async function refresh() {
@@ -183,6 +295,25 @@ $('start-on-open').addEventListener('change', (event) =>
 $('folder').addEventListener('click', () => run('open_data_folder'));
 $('library').addEventListener('click', () => run('open_library_folder'));
 $('backups').addEventListener('click', () => run('open_backups_folder'));
+
+$('wifi-toggle').addEventListener('click', () =>
+  latest?.wifi.on ? run('wifi_off') : turnWifiOn(),
+);
+$('wifi-cancel').addEventListener('click', () => $('wifi-notice').close());
+$('wifi-go').addEventListener('click', () => {
+  $('wifi-notice').close();
+  run('wifi_on', { adapter: latest?.wifi.network?.adapter ?? null, atHome: $('wifi-home').checked });
+});
+$('wifi-network').addEventListener('change', (event) => {
+  if (event.target.value) run('wifi_network', { adapter: event.target.value });
+});
+$('wifi-table').addEventListener('change', (event) => run('wifi_table', { id: event.target.value }));
+$('open-table').addEventListener('click', () => run('wifi_open_table'));
+$('table-page').addEventListener('click', () => {
+  if (latest?.wifi.table) run('open_table_page', { id: latest.wifi.table.id });
+});
+$('wifi-signout').addEventListener('click', () => run('wifi_sign_everyone_out'));
+$('wifi-fix').addEventListener('click', () => run('open_network_settings'));
 
 $('pair-website').value = localStorage.getItem('website') ?? '';
 refresh();

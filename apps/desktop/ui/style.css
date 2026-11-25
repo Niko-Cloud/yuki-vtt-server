@@ -362,3 +362,101 @@ details[open] summary {
   min-height: 36px;
   padding: 4px 14px;
 }
+
+/* The wifi table: its switch, the room's code and the TV's. */
+.row--between {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.field select {
+  min-height: var(--touch);
+  border-radius: 12px;
+  border: 1px solid var(--ink-soft);
+  background: var(--panel-raised);
+  color: var(--text);
+  font: inherit;
+  padding: 0 10px;
+}
+
+.codes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.qr-box {
+  margin: 0;
+  text-align: center;
+}
+
+.qr {
+  background: #fff;
+  border-radius: 12px;
+  padding: 8px;
+  line-height: 0;
+}
+
+.qr svg {
+  width: 220px;
+  height: 220px;
+}
+
+.qr--small svg {
+  width: 160px;
+  height: 160px;
+}
+
+.codes__side {
+  flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.tv strong {
+  font-size: 1.3em;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+}
+
+.firewall-lines code {
+  display: block;
+  padding: 8px 10px;
+  margin: 6px 0;
+  border-radius: 10px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.dialog {
+  max-width: 520px;
+  border: 1px solid var(--ink-soft);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+  padding: 20px;
+}
+
+.dialog::backdrop {
+  background: rgba(10, 15, 20, 0.7);
+}
+
+.dialog > * + *,
+#wifi-open > * + * {
+  margin-top: 12px;
+}
+
+.firewall-lines p {
+  margin: 8px 0 0;
+}

@@ -156,9 +156,14 @@ pub async fn open(
     }
     let credentials = Credentials::from(&headers, query.pass);
     let access = access::at_table(&state, &table_id, &credentials)?;
+    // Who has the table open, and which way, for the DM's window while it's open.
+    let here = state.lan.connected(door, &table_id, &access.name);
     let (runs, seats) = (access.runs(), access.seat_ids);
     let events = state.events.listen(&table_id);
-    Ok(upgrade.on_upgrade(move |socket| stream(socket, events, runs, seats)))
+    Ok(upgrade.on_upgrade(move |socket| async move {
+        stream(socket, events, runs, seats).await;
+        drop(here);
+    }))
 }
 
 // Around the seats an event is for (whoever runs the table gets it too), before the event;

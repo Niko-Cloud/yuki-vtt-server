@@ -14,6 +14,7 @@ use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_opener::OpenerExt;
 use yuki_vtt_server::host::{self, Running, TableCard};
+use yuki_vtt_server::lan::{self, setup};
 use yuki_vtt_server::{cloudflared, secrets, tunnel, website};
 
 const PORT: u16 = 4610;
@@ -40,6 +41,10 @@ struct Notes {
     link_offer: Option<(String, String)>,
     /// How the connection looked once hosting started: tunnel, website, upload.
     connection: Option<yuki_vtt_server::connection::Connection>,
+    /// The table the wifi table shows the room; the newest when none was picked.
+    wifi_table: Option<String>,
+    /// The network the DM picked for the wifi when there's more than one.
+    wifi_adapter: Option<String>,
 }
 
 struct TrayLines {
@@ -73,6 +78,119 @@ struct Status {
     start_on_open: bool,
     has_tray: bool,
     version: &'static str,
+    /// The wifi table: the switch, the codes and who is on it.
+    wifi: Wifi,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Wifi {
+    on: bool,
+    /// Where it listens, like "192.168.1.150:4611": the TV's short address.
+    address: Option<String>,
+    /// The networks phones could reach this computer on.
+    networks: Vec<lan::Network>,
+    /// The one it opens on (or is open on); none when the DM has to pick.
+    network: Option<lan::Network>,
+    /// The safety notice shows before turning on here.
+    asks: bool,
+    firewall: Option<setup::Firewall>,
+    table: Option<TableCard>,
+    /// The QR codes, as SVG: the room's, and the TV's.
+    room_code: Option<String>,
+    tv_code: Option<String>,
+    on_wifi: Vec<String>,
+    on_internet: Vec<String>,
+    /// On a while and no device has reached it.
+    nobody_yet: bool,
+}
+
+fn qr_svg(text: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color>()
+            .min_dimensions(220, 220)
+            .quiet_zone(true)
+            .build(),
+    )
+}
+
+// The table's own invite code on this host, for the room's codes.
+fn host_invite(running: &Running, table_id: &str) -> Option<String> {
+    running
+        .state
+        .db()
+        .query_row(
+            "SELECT invite_token FROM tables WHERE id = ?1",
+            [table_id],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+fn wifi_status(
+    shared: &Shared,
+    running: Option<&Running>,
+    notes: &Notes,
+    tables: &[TableCard],
+) -> Wifi {
+    let networks = lan::networks();
+    let settings = setup::Settings::load(&shared.data);
+    let table = notes
+        .wifi_table
+        .as_ref()
+        .and_then(|id| tables.iter().find(|t| &t.id == id))
+        .or(tables.first())
+        .cloned();
+    let on = running.is_some_and(Running::wifi_on);
+    let address = running.and_then(|r| r.state.lan.address());
+    let network = match (on, address) {
+        (true, Some(address)) => networks
+            .iter()
+            .find(|n| std::net::IpAddr::V4(n.address) == address.ip())
+            .cloned(),
+        _ => notes
+            .wifi_adapter
+            .as_ref()
+            .and_then(|a| networks.iter().find(|n| &n.adapter == a))
+            .or_else(|| settings.pick(&networks))
+            .cloned(),
+    };
+    let mut wifi = Wifi {
+        on,
+        address: address.map(|a| a.to_string()),
+        asks: network.as_ref().is_none_or(|n| settings.asks_on(n)),
+        firewall: network.as_ref().map(|n| setup::firewall(n, lan::PORT)),
+        networks,
+        network,
+        table: table.clone(),
+        ..Wifi::default()
+    };
+    if let (Some(running), Some(address), Some(table)) = (running, address, &table)
+        && on
+    {
+        if let Some(invite) = host_invite(running, &table.id) {
+            wifi.room_code = qr_svg(&format!(
+                "http://{address}/lan/{}#invite={invite}",
+                table.id
+            ));
+            wifi.tv_code = qr_svg(&format!(
+                "http://{address}/lan/{}/screen#invite={invite}",
+                table.id
+            ));
+        }
+        for here in running.state.lan.everyone() {
+            if here.table_id == table.id {
+                if here.wifi {
+                    wifi.on_wifi.push(here.name);
+                } else {
+                    wifi.on_internet.push(here.name);
+                }
+            }
+        }
+        wifi.nobody_yet = running.state.lan.nobody_yet();
+    }
+    wifi
 }
 
 fn paired_website(shared: &Shared) -> Option<String> {
@@ -103,7 +221,10 @@ async fn status(shared: State<'_, Shared>) -> Result<Status, String> {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    let tables = host::tables(&shared.data).unwrap_or_default();
+    let wifi = wifi_status(&shared, running.as_ref(), &notes, &tables);
     Ok(Status {
+        wifi,
         hosting: running.is_some(),
         starting: notes.starting,
         address: running.as_ref().and_then(Running::public_address),
@@ -118,7 +239,7 @@ async fn status(shared: State<'_, Shared>) -> Result<Status, String> {
             .map(|r| r.state.events.listeners())
             .unwrap_or(0),
         requests: running.as_ref().map(waiting).unwrap_or_default(),
-        tables: host::tables(&shared.data).unwrap_or_default(),
+        tables,
         data_folder: shared.data.display().to_string(),
         library_skipped: running
             .as_ref()
@@ -237,6 +358,136 @@ async fn stop(app: &AppHandle) {
         host.stop().await;
     }
     refresh_tray(app, false, None, 0);
+}
+
+/// Opens the wifi table: on the network the DM picked (or the only one, or last time's), with
+/// "I'm at home, don't ask again" kept for that network.
+#[tauri::command]
+async fn wifi_on(app: AppHandle, adapter: Option<String>, at_home: bool) -> Result<(), String> {
+    let shared = app.state::<Shared>();
+    let mut running = shared.running.lock().await;
+    let Some(host) = running.as_mut() else {
+        return Err("Start hosting first".into());
+    };
+    let networks = lan::networks();
+    let mut settings = setup::Settings::load(&shared.data);
+    let network = match &adapter {
+        Some(adapter) => networks.iter().find(|n| &n.adapter == adapter),
+        None => settings.pick(&networks),
+    }
+    .cloned()
+    .ok_or("Pick the network your players are on")?;
+    let opened = host.open_wifi(&network.adapter).await;
+    if let Err(problem) = &opened {
+        note(&shared, |n| n.problem = Some(problem.clone()));
+    }
+    opened?;
+    settings.opened_on(&network, at_home);
+    if let Err(error) = settings.save(&shared.data) {
+        tracing::warn!("couldn't keep the wifi choice: {error}");
+    }
+    let table = {
+        let notes = shared.notes.lock().unwrap_or_else(|p| p.into_inner());
+        notes.wifi_table.clone()
+    }
+    .or_else(|| {
+        host::tables(&shared.data)
+            .ok()?
+            .first()
+            .map(|t| t.id.clone())
+    });
+    host.state.lan.show(table);
+    note(&shared, |n| {
+        n.problem = None;
+        n.wifi_adapter = Some(network.adapter.clone());
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn wifi_off(app: AppHandle) -> Result<(), String> {
+    let shared = app.state::<Shared>();
+    if let Some(host) = shared.running.lock().await.as_mut() {
+        host.close_wifi().await;
+    }
+    Ok(())
+}
+
+/// Which network the wifi opens on, when there's more than one.
+#[tauri::command]
+fn wifi_network(shared: State<'_, Shared>, adapter: String) {
+    note(&shared, |n| n.wifi_adapter = Some(adapter));
+}
+
+/// Which table the room's codes are for.
+#[tauri::command]
+async fn wifi_table(shared: State<'_, Shared>, id: String) -> Result<(), String> {
+    note(&shared, |n| n.wifi_table = Some(id.clone()));
+    if let Some(host) = shared.running.lock().await.as_ref()
+        && host.wifi_on()
+    {
+        host.state.lan.show(Some(id));
+    }
+    Ok(())
+}
+
+/// Opens the wifi table in this computer's browser, signed in as the DM by a one-time code.
+#[tauri::command]
+async fn wifi_open_table(app: AppHandle) -> Result<(), String> {
+    let shared = app.state::<Shared>();
+    let running = shared.running.lock().await;
+    let host = running.as_ref().ok_or("Start hosting first")?;
+    let address = host
+        .state
+        .lan
+        .address()
+        .ok_or("Turn on the wifi table first")?;
+    let table = {
+        let notes = shared.notes.lock().unwrap_or_else(|p| p.into_inner());
+        notes.wifi_table.clone()
+    }
+    .or_else(|| {
+        host::tables(&shared.data)
+            .ok()?
+            .first()
+            .map(|t| t.id.clone())
+    })
+    .ok_or("Make a table on the website first")?;
+    let code = host.state.lan.code();
+    app.opener()
+        .open_url(
+            format!("http://{address}/lan/dm#code={code}&party={table}"),
+            None::<&str>,
+        )
+        .map_err(|error| format!("Couldn't open the browser: {error}"))
+}
+
+/// Ends every phone's wifi token and the DM's wifi keys.
+#[tauri::command]
+async fn wifi_sign_everyone_out(app: AppHandle) -> Result<(), String> {
+    let shared = app.state::<Shared>();
+    if let Some(host) = shared.running.lock().await.as_ref() {
+        lan::sign_everyone_out(&host.state).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// The table's page on the website, where its invite link is, for friends who aren't here.
+#[tauri::command]
+async fn open_table_page(app: AppHandle, id: String) -> Result<(), String> {
+    let shared = app.state::<Shared>();
+    let site = paired_website(&shared).ok_or("Connect to your account first")?;
+    app.opener()
+        .open_url(format!("{site}/party/{id}"), None::<&str>)
+        .map_err(|error| format!("Couldn't open the browser: {error}"))
+}
+
+/// Windows' network settings, to call the home wifi Private.
+#[tauri::command]
+fn open_network_settings(app: AppHandle) -> Result<(), String> {
+    app.opener()
+        .open_url("ms-settings:network-wifi", None::<&str>)
+        .map_err(|error| format!("Couldn't open the settings: {error}"))
 }
 
 #[tauri::command]
@@ -716,7 +967,15 @@ fn main() {
             answer_link,
             answer_request,
             backup_table,
-            restore_table
+            restore_table,
+            wifi_on,
+            wifi_off,
+            wifi_network,
+            wifi_table,
+            wifi_open_table,
+            wifi_sign_everyone_out,
+            open_table_page,
+            open_network_settings
         ])
         .setup(|app| {
             let data = app.path().app_data_dir()?;

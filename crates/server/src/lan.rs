@@ -7,6 +7,8 @@
 //! with "w." and only open the wifi door; the website's seat tokens and the DM's real key only
 //! open the tunnel's.
 
+pub mod setup;
+
 use crate::error::AppError;
 use crate::state::AppState;
 use axum::Json;
@@ -222,6 +224,7 @@ pub async fn wifi_door(
             "That's done on the DM's laptop, not on the wifi table",
         );
     }
+    state.lan.reached();
     request.extensions_mut().insert(Door::Wifi);
     next.run(request).await
 }
@@ -522,7 +525,7 @@ pub async fn claim(
 /// The phones waiting at a table for a seat, as the DM sees them.
 pub fn claims(db: &Connection, table_id: &str) -> crate::error::Result<Vec<Value>> {
     let mut rows = db.prepare(
-        "SELECT c.id, s.snapshot, c.created_at FROM lan_claims c JOIN seats s ON s.id = c.seat_id WHERE c.table_id = ?1 AND c.created_at >= ?2 ORDER BY c.created_at",
+        "SELECT c.id, s.snapshot, c.created_at, s.kind FROM lan_claims c JOIN seats s ON s.id = c.seat_id WHERE c.table_id = ?1 AND c.created_at >= ?2 ORDER BY c.created_at",
     )?;
     let found = rows
         .query_map(
@@ -532,20 +535,33 @@ pub fn claims(db: &Connection, table_id: &str) -> crate::error::Result<Vec<Value
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(found
         .into_iter()
-        .map(|(id, text, at)| {
+        .map(|(id, text, at, kind)| {
             let snapshot: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let screen = kind == "screen";
+            let (name, classes) = if screen {
+                ("A TV screen", "Shows the map")
+            } else {
+                (
+                    snapshot["summary"]["name"]
+                        .as_str()
+                        .unwrap_or("A character"),
+                    snapshot["summary"]["classes"].as_str().unwrap_or(""),
+                )
+            };
             json!({
                 "id": id,
-                "name": snapshot["summary"]["name"].as_str().unwrap_or("A character"),
-                "classes": snapshot["summary"]["classes"].as_str().unwrap_or(""),
+                "name": name,
+                "classes": classes,
                 "account": true,
                 "wifi": true,
+                "screen": screen,
                 "at": crate::ids::iso(at),
             })
         })
@@ -588,21 +604,68 @@ pub fn answer_claim(
             )?;
         }
         db.execute("DELETE FROM lan_claims WHERE id = ?1", [claim_id])?;
+        // A screen turned away was only sat down to wait: it goes.
+        if !accept {
+            db.execute(
+                "DELETE FROM seats WHERE id = ?1 AND kind = 'screen'",
+                [&seat_id],
+            )?;
+        }
     }
     state.events.changed(table_id);
     Ok(true)
+}
+
+/// `GET /api/lan/shown`, on the wifi: the table the DM's window shows the room, for a TV that
+/// typed the short address (it has no code to sit down with, so it asks the DM).
+pub async fn shown(State(state): State<AppState>) -> crate::error::Result<Json<Value>> {
+    let Some(table_id) = state.lan.shown() else {
+        return Ok(Json(Value::Null));
+    };
+    let name: Option<String> = state
+        .db()
+        .query_row(
+            "SELECT name FROM tables WHERE id = ?1",
+            [&table_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(Json(match name {
+        Some(name) => json!({ "partyId": table_id, "name": name }),
+        None => Value::Null,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenAsk {
+    invite: Option<String>,
+    party_id: Option<String>,
 }
 
 /// `POST /api/lan/screen`, on the wifi: a TV sits down as a screen with the room's code, as
 /// the website's screen link does, and gets a wifi token.
 pub async fn screen(
     State(state): State<AppState>,
-    Json(body): Json<Invited>,
+    Json(body): Json<ScreenAsk>,
 ) -> crate::error::Result<(StatusCode, Json<Value>)> {
+    // With the room's code it sits down at once; with only the shown table, it asks the DM.
+    let invite = match (&body.invite, &body.party_id) {
+        (Some(invite), _) => invite.clone(),
+        (None, Some(party)) if state.lan.shown().as_ref() == Some(party) => {
+            let invite: String = state.db().query_row(
+                "SELECT invite_token FROM tables WHERE id = ?1",
+                [party],
+                |row| row.get(0),
+            )?;
+            return ask_for_screen(&state, &invite);
+        }
+        _ => return Err(AppError::not_found("Scan the TV code on the DM's laptop")),
+    };
     let (table_id, seat_id, token) = {
         let db = state.db();
         // The seat's own website token is never handed out: the TV only holds a wifi one.
-        let (table_id, seat_id, _) = crate::seats::sit_screen(&db, &body.invite)?;
+        let (table_id, seat_id, _) = crate::seats::sit_screen(&db, &invite)?;
         let token = give_token(&db, &table_id, &seat_id)?;
         (table_id, seat_id, token)
     };
@@ -610,6 +673,41 @@ pub async fn screen(
     Ok((
         StatusCode::CREATED,
         Json(json!({ "partyId": table_id, "seatId": seat_id, "seatToken": token, "screen": true })),
+    ))
+}
+
+// A TV with only the address: its screen seat waits as a claim until the DM says yes (and goes
+// again if they say no).
+fn ask_for_screen(
+    state: &AppState,
+    invite: &str,
+) -> crate::error::Result<(StatusCode, Json<Value>)> {
+    let token = secret();
+    let (table_id, seat_id) = {
+        let db = state.db();
+        let waiting: i64 = db.query_row(
+            "SELECT COUNT(*) FROM lan_claims c JOIN seats s ON s.id = c.seat_id WHERE s.kind = 'screen'",
+            [],
+            |row| row.get(0),
+        )?;
+        if waiting >= MOST_CLAIMS {
+            return Err(AppError::forbidden(
+                "Too many screens are waiting: ask the DM to answer them first",
+            ));
+        }
+        let (table_id, seat_id, _) = crate::seats::sit_screen(&db, invite)?;
+        db.execute(
+            "INSERT INTO lan_claims (id, table_id, seat_id, token_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![crate::ids::id(), table_id, seat_id, crate::ids::hash(&token), crate::ids::now()],
+        )?;
+        (table_id, seat_id)
+    };
+    state.events.changed(&table_id);
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            json!({ "partyId": table_id, "seatId": seat_id, "seatToken": token, "screen": true, "waiting": true }),
+        ),
     ))
 }
 
@@ -637,6 +735,35 @@ struct Inner {
     install_id: Mutex<String>,
     // A web app folder to serve instead of the downloaded pack (for trying out a local build).
     pack_dir: Mutex<Option<std::path::PathBuf>>,
+    // Who has a table open right now, by connection, with the door they came through.
+    connected: Mutex<HashMap<u64, Connected>>,
+    next_connection: std::sync::atomic::AtomicU64,
+    // When the wifi opened, and whether any device has reached it since.
+    opened_at: Mutex<Option<Instant>>,
+    reached: std::sync::atomic::AtomicBool,
+    // The table the window shows the room, which a TV that typed the short address asks for.
+    shown: Mutex<Option<String>>,
+}
+
+/// Someone with a table open, as the window lists them.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connected {
+    pub table_id: String,
+    pub name: String,
+    pub wifi: bool,
+}
+
+/// Held while a live channel is open; the window stops listing it once dropped.
+pub struct Here {
+    lan: Lan,
+    id: u64,
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        locked(&self.lan.inner.connected).remove(&self.id);
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -660,6 +787,9 @@ impl Lan {
 
     /// Where the wifi listens now: set by the listener as it opens and moves (and by tests).
     pub fn set_address(&self, address: Option<SocketAddr>) {
+        if address.is_some() {
+            locked(&self.inner.opened_at).get_or_insert_with(Instant::now);
+        }
         let mut current = locked(&self.inner.address);
         if let Some(before) = *current
             && Some(before) != address
@@ -669,8 +799,65 @@ impl Lan {
         *current = address;
     }
 
+    /// Notes a live channel being open, until the answer is dropped.
+    pub fn connected(&self, door: Door, table_id: &str, name: &str) -> Here {
+        let id = self
+            .inner
+            .next_connection
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        locked(&self.inner.connected).insert(
+            id,
+            Connected {
+                table_id: table_id.to_string(),
+                name: name.to_string(),
+                wifi: door == Door::Wifi,
+            },
+        );
+        Here {
+            lan: self.clone(),
+            id,
+        }
+    }
+
+    /// Everyone with a table open now.
+    pub fn everyone(&self) -> Vec<Connected> {
+        let mut all: Vec<Connected> = locked(&self.inner.connected).values().cloned().collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
+    }
+
+    /// A device reached the wifi table.
+    pub fn reached(&self) {
+        self.inner
+            .reached
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The wifi has been on a couple of minutes and no device has reached it: the window's
+    /// "nobody connected" hint.
+    pub fn nobody_yet(&self) -> bool {
+        let opened = *locked(&self.inner.opened_at);
+        opened.is_some_and(|at| at.elapsed() > Duration::from_secs(120))
+            && !self
+                .inner
+                .reached
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn shown(&self) -> Option<String> {
+        locked(&self.inner.shown).clone()
+    }
+
+    pub fn show(&self, table_id: Option<String>) {
+        *locked(&self.inner.shown) = table_id;
+    }
+
     /// Turning the wifi off forgets where it was and ends the DM's wifi keys.
     pub fn forget(&self) {
+        *locked(&self.inner.opened_at) = None;
+        self.inner
+            .reached
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         *locked(&self.inner.address) = None;
         *locked(&self.inner.old) = None;
         locked(&self.inner.dm_keys).clear();

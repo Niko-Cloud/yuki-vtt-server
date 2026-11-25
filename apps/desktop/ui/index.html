@@ -30,6 +30,92 @@
         <p id="problem" class="problem" hidden></p>
       </section>
 
+      <section id="wifi-card" class="card card--main" hidden>
+        <div class="row row--between">
+          <h2>Play on this wifi</h2>
+          <button id="wifi-toggle" type="button" class="button">Turn on</button>
+        </div>
+        <p id="wifi-about" class="muted">
+          Players at your table join with their phones, and a TV can show the map, all through
+          your wifi. Faster, and it keeps going if the internet drops.
+        </p>
+        <label id="wifi-network-row" class="field" hidden>
+          <span>Which network are your players on?</span>
+          <select id="wifi-network"></select>
+        </label>
+        <label id="wifi-table-row" class="field">
+          <span>Table</span>
+          <select id="wifi-table"></select>
+        </label>
+        <p id="wifi-public" class="notice" hidden>
+          Windows thinks this is a public wifi, so phones can't join. If this is your home wifi,
+          press Fix it and choose Private. Don't do this on a cafe or hotel wifi.
+          <button id="wifi-fix" type="button" class="link">Fix it</button>
+        </p>
+        <div id="wifi-open" hidden>
+          <div class="codes">
+            <figure class="qr-box">
+              <div id="room-code" class="qr"></div>
+              <figcaption><strong>At the table?</strong> Scan this</figcaption>
+            </figure>
+            <div class="codes__side">
+              <p><strong>Not here?</strong> Send them the table's invite link from its page on the website.</p>
+              <button id="table-page" type="button" class="link">Open the table's page</button>
+              <p class="tv">TV: open <strong id="tv-address"></strong> in its browser</p>
+              <details>
+                <summary>Or scan the TV code</summary>
+                <div id="tv-code" class="qr qr--small"></div>
+              </details>
+              <button id="open-table" type="button" class="button button--main">Open the table</button>
+            </div>
+          </div>
+          <p id="wifi-who" class="muted"></p>
+          <div id="wifi-nobody" class="notice" hidden>
+            <p>
+              No phone has reached the table yet. Check that phones are on the same wifi as this
+              laptop, and the firewall.
+            </p>
+            <div class="firewall-lines"></div>
+          </div>
+          <p class="muted">
+            Closing the lid may put the laptop to sleep and stop the table. For the best speed,
+            put the laptop on 5 GHz wifi or on a cable to the router.
+          </p>
+          <button id="wifi-signout" type="button" class="link">Sign everyone out of the wifi</button>
+        </div>
+      </section>
+
+      <dialog id="wifi-notice" class="dialog">
+        <h2>Play on this wifi</h2>
+        <p>
+          Players at your table can join with their phones, and a TV can show the map, all through
+          your wifi. Faster, and it keeps going if the internet drops.
+        </p>
+        <p class="notice">
+          <strong>Only use this at home, or on a wifi you trust.</strong> Not on cafe, hotel,
+          school or airport wifi: other people on that wifi could see your game. (It often won't
+          work there anyway.)
+        </p>
+        <div class="firewall-lines"></div>
+        <details>
+          <summary>More details</summary>
+          <p class="muted">
+            On the wifi the table isn't encrypted (plain http), because a laptop at home can't get
+            a certificate for its own address. Anyone on the same network could watch it. The
+            keys phones get on the wifi only work on the wifi, the table's own settings stay on
+            this laptop, and you let in every new phone or TV.
+          </p>
+        </details>
+        <label class="check">
+          <input id="wifi-home" type="checkbox" />
+          <span>I'm at home, don't ask again on this wifi</span>
+        </label>
+        <div class="row">
+          <button id="wifi-cancel" type="button" class="button">Cancel</button>
+          <button id="wifi-go" type="button" class="button button--main">Turn on</button>
+        </div>
+      </dialog>
+
       <section id="waiting-card" class="card card--main" hidden aria-live="polite">
         <h2>Waiting to join</h2>
         <ul id="waiting" class="tables"></ul>

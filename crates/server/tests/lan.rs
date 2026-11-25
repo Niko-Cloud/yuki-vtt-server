@@ -892,3 +892,92 @@ mod own_changes {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }
+
+mod short_address {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_tv_that_typed_the_address_asks_the_dm_for_the_shown_table() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (_, shown) = wifi_call(&wifi, "GET", "/lan/shown", &[], None).await;
+        assert_eq!(shown, serde_json::Value::Null);
+        // Not a table the window isn't showing.
+        let (status, _) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/screen",
+            &[],
+            Some(json!({ "partyId": t.id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        state.lan.show(Some(t.id.clone()));
+        let (_, shown) = wifi_call(&wifi, "GET", "/lan/shown", &[], None).await;
+        assert_eq!(shown["partyId"], t.id.as_str());
+        let (status, asked) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/screen",
+            &[],
+            Some(json!({ "partyId": t.id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{asked}");
+        assert_eq!(asked["waiting"], true);
+        let token = asked["seatToken"].as_str().unwrap().to_string();
+        let waiting = yuki_vtt_server::requests::waiting(&state.db(), &t.id).unwrap();
+        assert_eq!(waiting[0]["screen"], true);
+        assert_eq!(waiting[0]["name"], "A TV screen");
+
+        // Turned away, the screen's seat goes too.
+        let id = waiting[0]["id"].as_str().unwrap().to_string();
+        yuki_vtt_server::requests::answer(&state, &t.id, &id, false).unwrap();
+        let seats: i64 = state
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM seats WHERE kind = 'screen'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(seats, 0);
+        let (status, _) = wifi_call(
+            &wifi,
+            "GET",
+            "/seat/status",
+            &[("x-seat-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Let in, it watches.
+        let (_, asked) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/screen",
+            &[],
+            Some(json!({ "partyId": t.id })),
+        )
+        .await;
+        let token = asked["seatToken"].as_str().unwrap().to_string();
+        let id = yuki_vtt_server::requests::waiting(&state.db(), &t.id).unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        yuki_vtt_server::requests::answer(&state, &t.id, &id, true).unwrap();
+        let (_, view) = wifi_call(
+            &wifi,
+            "GET",
+            &format!("/tables/{}", t.id),
+            &[("x-seat-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(view["you"]["screen"], true);
+    }
+}

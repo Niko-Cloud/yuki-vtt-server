@@ -228,4 +228,5 @@ fn api() -> Router<AppState> {
         .route("/lan/seats", post(lan::seats))
         .route("/lan/claim", post(lan::claim))
         .route("/lan/screen", post(lan::screen))
+        .route("/lan/shown", get(lan::shown))
 }
