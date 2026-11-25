@@ -200,6 +200,22 @@ mod pack {
         assert!(body.len() <= 5000);
         let (status, _, _) = load(&wifi, "/assets/gone-9z9z.js", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        // An address under the API no route took is a missing route, not the page.
+        let (status, _, body) = load(&wifi, "/api/characters/abc", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(String::from_utf8_lossy(&body).contains("statusCode"));
+        // The page carries its own policy: its own files, the wifi's live channel, the website.
+        state.lan.set_website(Some("https://yuki.example".into()));
+        let (_, headers, body) = load(&wifi, "/", None).await;
+        let policy = headers["content-security-policy"].to_str().unwrap();
+        assert!(policy.contains("script-src 'self'"), "{policy}");
+        assert!(policy.contains(&format!("ws://{WIFI}")), "{policy}");
+        assert!(policy.contains("https://yuki.example"), "{policy}");
+        assert!(
+            String::from_utf8(body)
+                .unwrap()
+                .contains(r#"name="yuki-website" content="https://yuki.example""#)
+        );
         // The pages are behind the wifi door too.
         let response = wifi
             .clone()

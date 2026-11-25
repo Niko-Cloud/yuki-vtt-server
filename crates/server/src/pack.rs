@@ -219,12 +219,32 @@ pub fn keep_fresh(data: PathBuf, website: String) -> tokio::task::JoinHandle<()>
     })
 }
 
-// The wifi page, as the app's page with the wifi's mark in it.
-fn marked(page: &str) -> String {
+// The wifi page, as the app's page with the wifi's mark in it, and the website it belongs to
+// (where it signs players in while there's internet).
+fn marked(page: &str, website: Option<&str>) -> String {
+    let website = website
+        .filter(|w| {
+            w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || ":/.-".contains(c))
+        })
+        .map(|w| format!(r#"<meta name="yuki-website" content="{w}">"#))
+        .unwrap_or_default();
+    let marks = format!("{MARK}{website}");
     match page.find("</head>") {
-        Some(at) => format!("{}{MARK}\n{}", &page[..at], &page[at..]),
-        None => format!("{MARK}\n{page}"),
+        Some(at) => format!("{}{marks}\n{}", &page[..at], &page[at..]),
+        None => format!("{marks}\n{page}"),
     }
+}
+
+// What the wifi page may load and call: its own files and this laptop, the website (to check
+// for internet and sign a player in), Google's fonts as the website uses them, and pictures
+// made in the page. The website sends its own policy; this is the wifi's.
+fn policy(website: Option<&str>, address: Option<std::net::SocketAddr>) -> String {
+    let site = website.unwrap_or("");
+    let live = address.map(|a| format!("ws://{a}")).unwrap_or_default();
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' {live} {site}; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    )
 }
 
 fn content_type(path: &Path) -> &'static str {
@@ -259,6 +279,11 @@ const NOT_READY: &str = "<!doctype html><html lang=en><meta charset=utf-8><meta 
 pub async fn serve(State(state): State<AppState>, request: Request) -> Response {
     let dir = state.lan.pack_dir(&state.config.data_dir);
     let path = request.uri().path().trim_start_matches('/');
+    let website = state.lan.website();
+    // An address under the API that no route took is a missing route, not a page.
+    if path.starts_with("api/") || path == "api" {
+        return crate::error::AppError::not_found("No such thing on this table").into_response();
+    }
     let wants = request
         .headers()
         .get(header::ACCEPT_ENCODING)
@@ -272,10 +297,10 @@ pub async fn serve(State(state): State<AppState>, request: Request) -> Response 
         if path.starts_with("assets/") {
             return StatusCode::NOT_FOUND.into_response();
         }
-        return page(&dir);
+        return page(&dir, website.as_deref(), state.lan.address());
     };
     if file == Path::new("index.html") {
-        return page(&dir);
+        return page(&dir, website.as_deref(), state.lan.address());
     }
     let target = dir.join(&file);
     // The smallest copy the browser takes.
@@ -311,14 +336,21 @@ pub async fn serve(State(state): State<AppState>, request: Request) -> Response 
     response
 }
 
-fn page(dir: &Path) -> Response {
+fn page(dir: &Path, website: Option<&str>, address: Option<std::net::SocketAddr>) -> Response {
     let html = std::fs::read_to_string(dir.join("index.html"))
-        .map(|page| marked(&page))
+        .map(|page| marked(&page, website))
         .unwrap_or_else(|_| NOT_READY.to_string());
     let mut response = axum::response::Html(html).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(policy) = HeaderValue::from_str(&policy(website, address)) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     response
 }
 
@@ -365,9 +397,16 @@ mod tests {
 
     #[test]
     fn marks_the_page_as_the_wifi_table() {
-        let page = marked("<html><head><title>Yuki</title></head><body></body></html>");
+        let page = marked(
+            "<html><head><title>Yuki</title></head><body></body></html>",
+            Some("https://yuki.example"),
+        );
         assert!(page.contains(r#"<meta name="yuki-lan" content="1">"#));
+        assert!(page.contains(r#"<meta name="yuki-website" content="https://yuki.example">"#));
         assert!(page.find(MARK) < page.find("</head>"));
+        // A website address that could break out of the attribute isn't written.
+        let odd = marked("<head></head>", Some("https://x\"><script>"));
+        assert!(!odd.contains("yuki-website"));
     }
 
     #[test]

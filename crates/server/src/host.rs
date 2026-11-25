@@ -103,6 +103,9 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
         install_id(&options.data).map_err(problem("Couldn't keep the install id"))?,
     );
     state.lan.set_pack_dir(options.pack.clone());
+    state
+        .lan
+        .set_website(paired.as_ref().map(|(site, _)| site.clone()));
     let address = SocketAddr::from(([127, 0, 0, 1], options.port));
     let listener = tokio::net::TcpListener::bind(address)
         .await

@@ -735,6 +735,8 @@ struct Inner {
     install_id: Mutex<String>,
     // A web app folder to serve instead of the downloaded pack (for trying out a local build).
     pack_dir: Mutex<Option<std::path::PathBuf>>,
+    // The paired website, for the wifi page to sign players in at while there's internet.
+    website: Mutex<Option<String>>,
     // Who has a table open right now, by connection, with the door they came through.
     connected: Mutex<HashMap<u64, Connected>>,
     next_connection: std::sync::atomic::AtomicU64,
@@ -877,6 +879,14 @@ impl Lan {
         locked(&self.inner.pack_dir)
             .clone()
             .unwrap_or_else(|| crate::pack::folder(data))
+    }
+
+    pub fn website(&self) -> Option<String> {
+        locked(&self.inner.website).clone()
+    }
+
+    pub fn set_website(&self, website: Option<String>) {
+        *locked(&self.inner.website) = website;
     }
 
     pub fn set_pack_dir(&self, dir: Option<std::path::PathBuf>) {
