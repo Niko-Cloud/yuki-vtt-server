@@ -182,6 +182,8 @@ struct Inner {
     // A random id made once per data folder, so a page looking for the host after it moved
     // finds this one and not another host on the same wifi.
     install_id: Mutex<String>,
+    // A web app folder to serve instead of the downloaded pack (for trying out a local build).
+    pack_dir: Mutex<Option<std::path::PathBuf>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -228,6 +230,17 @@ impl Lan {
 
     pub fn set_install_id(&self, id: String) {
         *locked(&self.inner.install_id) = id;
+    }
+
+    /// Where the wifi table's pages come from: the downloaded pack, or a folder given instead.
+    pub fn pack_dir(&self, data: &std::path::Path) -> std::path::PathBuf {
+        locked(&self.inner.pack_dir)
+            .clone()
+            .unwrap_or_else(|| crate::pack::folder(data))
+    }
+
+    pub fn set_pack_dir(&self, dir: Option<std::path::PathBuf>) {
+        *locked(&self.inner.pack_dir) = dir;
     }
 
     pub fn public_ip(&self) -> Option<IpAddr> {

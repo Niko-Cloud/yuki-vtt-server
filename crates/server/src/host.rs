@@ -18,6 +18,8 @@ pub struct Options {
     pub tunnel: bool,
     /// Websites allowed to use the host, beside the paired one.
     pub origins: Vec<String>,
+    /// A built web app to serve on the wifi instead of the one fetched from the website.
+    pub pack: Option<PathBuf>,
 }
 
 /// A host that is on. Dropping it without `stop` still closes the tunnel.
@@ -100,6 +102,7 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
     state.lan.set_install_id(
         install_id(&options.data).map_err(problem("Couldn't keep the install id"))?,
     );
+    state.lan.set_pack_dir(options.pack.clone());
     let address = SocketAddr::from(([127, 0, 0, 1], options.port));
     let listener = tokio::net::TcpListener::bind(address)
         .await
@@ -118,6 +121,10 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
         // Each table is copied now and then, so a bad night or a broken disk loses little.
         crate::backup::schedule(options.data.clone()),
     ];
+    // The wifi table's pages come from the website, kept fresh while there's internet.
+    if let (Some((site, _)), None) = (&paired, &options.pack) {
+        helpers.push(crate::pack::keep_fresh(options.data.clone(), site.clone()));
+    }
     let tunnel_address = if options.tunnel {
         let program =
             tunnel::find(&options.data).ok_or("The tunnel needs the cloudflared program")?;

@@ -20,6 +20,7 @@ pub mod lan;
 pub mod library;
 pub mod limits;
 pub mod maps;
+pub mod pack;
 pub mod passages;
 pub mod pictures;
 pub mod play;
@@ -102,11 +103,7 @@ pub fn app(state: AppState) -> Router {
 pub fn wifi_app(state: AppState) -> Router {
     Router::new()
         .nest("/api", api())
-        .fallback(|| async {
-            axum::response::Html(
-                "<!doctype html><meta charset=utf-8><title>Yuki</title><p>The wifi table isn't ready on this computer yet.",
-            )
-        })
+        .fallback(pack::serve)
         .layer(axum::middleware::from_fn_with_state(
             limits::Limits::default(),
             limits::check,

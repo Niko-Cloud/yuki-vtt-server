@@ -60,7 +60,7 @@ fn is_local(host: &str) -> bool {
     }
 }
 
-fn client() -> reqwest::Client {
+pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("yuki-vtt-server/", env!("CARGO_PKG_VERSION")))

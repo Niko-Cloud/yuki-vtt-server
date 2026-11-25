@@ -183,6 +183,7 @@ async fn start(app: &AppHandle) -> Result<(), String> {
             port: PORT,
             tunnel: true,
             origins: vec![],
+            pack: None,
         })
         .await
     }

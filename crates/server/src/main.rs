@@ -19,6 +19,8 @@ Options:
   --lan               also open the wifi table on this computer's home network
                       (port 4611), so phones and a TV in the room play straight to it
   --lan-adapter <name>  which network for --lan when there is more than one
+  --pack <folder>     serve this built web app on the wifi instead of the website's
+                      (for trying out a local build)
   --origin <url>      another website allowed to use this host; the paired one always is
                       (can be given more than once; also YUKI_VTT_ORIGINS, comma separated)
   --website <url>     pair: the Yuki Char Maker website, like https://yuki.example
@@ -37,6 +39,7 @@ struct Options {
     tunnel: bool,
     lan: bool,
     lan_adapter: Option<String>,
+    pack: Option<PathBuf>,
     website: Option<String>,
     name: Option<String>,
 }
@@ -53,6 +56,7 @@ fn options() -> Result<Options, String> {
         tunnel: false,
         lan: false,
         lan_adapter: None,
+        pack: None,
         website: None,
         name: None,
     };
@@ -96,6 +100,7 @@ fn options() -> Result<Options, String> {
             "--origin" => options.origins.push(value()?),
             "--tunnel" => options.tunnel = true,
             "--lan" => options.lan = true,
+            "--pack" => options.pack = Some(PathBuf::from(value()?)),
             "--lan-adapter" => {
                 options.lan = true;
                 options.lan_adapter = Some(value()?);
@@ -185,6 +190,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         port: options.port,
         tunnel: options.tunnel,
         origins: options.origins,
+        pack: options.pack,
     })
     .await?;
     if options.lan {

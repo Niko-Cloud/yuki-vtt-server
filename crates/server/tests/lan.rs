@@ -125,3 +125,166 @@ async fn raw(app: &axum::Router, method: &str, path: &str, headers: &[(&str, &st
         .unwrap()
         .status()
 }
+
+mod pack {
+    use super::*;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+    use tower::ServiceExt;
+    use yuki_vtt_server::pack::{self, LAN_API, Manifest, PackFile};
+
+    const PAGE: &str = "<!doctype html><html><head><title>Yuki</title></head><body><div id=root></div></body></html>";
+
+    // A page load through the wifi door; its status, headers and body.
+    async fn load(
+        wifi: &Router,
+        path: &str,
+        encoding: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut request = Request::builder().uri(path).header("host", WIFI);
+        if let Some(encoding) = encoding {
+            request = request.header("accept-encoding", encoding);
+        }
+        let response = wifi
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes().to_vec();
+        (parts.status, parts.headers, bytes)
+    }
+
+    #[tokio::test]
+    async fn serves_the_app_with_the_wifi_mark_on_its_page() {
+        let (_, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let (status, _, body) = load(&wifi, "/", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            String::from_utf8_lossy(&body).contains("Almost ready"),
+            "no pack yet"
+        );
+
+        let dir = tempfile::tempdir().unwrap().keep();
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("index.html"), PAGE).unwrap();
+        std::fs::write(dir.join("assets/app-1a2b.js"), "x".repeat(5000)).unwrap();
+        std::fs::write(dir.join("assets/app-1a2b.js.br"), b"pretend-brotli").unwrap();
+        state.lan.set_pack_dir(Some(dir));
+
+        for path in ["/", "/index.html", "/lan/party-1", "/table/party-1/map"] {
+            let (status, headers, body) = load(&wifi, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(headers["cache-control"], "no-cache", "{path}");
+            let page = String::from_utf8(body).unwrap();
+            assert!(
+                page.contains(r#"<meta name="yuki-lan" content="1">"#),
+                "{path}"
+            );
+        }
+        let (status, headers, body) = load(&wifi, "/assets/app-1a2b.js", Some("gzip, br")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-encoding"], "br");
+        assert_eq!(
+            headers["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(body, b"pretend-brotli");
+        let (_, headers, body) = load(&wifi, "/assets/app-1a2b.js", Some("identity")).await;
+        assert!(!headers.contains_key("content-encoding") || headers["content-encoding"] != "br");
+        assert!(body.len() <= 5000);
+        let (status, _, _) = load(&wifi, "/assets/gone-9z9z.js", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The pages are behind the wifi door too.
+        let response = wifi
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    // A pretend website on this computer that serves a pack, with `files` as they are listed and
+    // `served` as they really come down.
+    async fn website(listed: &[(&str, &[u8])], served: &[(&str, &[u8])]) -> String {
+        let manifest = Manifest {
+            version: "build-7".into(),
+            lan_api: LAN_API,
+            files: listed
+                .iter()
+                .map(|(path, bytes)| PackFile {
+                    path: path.to_string(),
+                    size: bytes.len() as u64,
+                    sha256: sha(bytes),
+                })
+                .collect(),
+        };
+        let mut router = Router::new().route(
+            "/host-pack.json",
+            axum::routing::get(move || async move { axum::Json(manifest) }),
+        );
+        for (path, bytes) in served {
+            let bytes = bytes.to_vec();
+            router = router.route(
+                &format!("/{path}"),
+                axum::routing::get(move || async move { bytes }),
+            );
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn fetches_the_pack_checks_every_file_and_keeps_a_good_one() {
+        let data = tempfile::tempdir().unwrap();
+        let script = "let a = 1;\n".repeat(300);
+        let files: [(&str, &[u8]); 2] = [
+            ("index.html", PAGE.as_bytes()),
+            ("assets/app-1a2b.js", script.as_bytes()),
+        ];
+        let site = website(&files, &files).await;
+        assert_eq!(pack::fetch(data.path(), &site).await.unwrap(), "build-7");
+        let dir = pack::folder(data.path());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("index.html")).unwrap(),
+            PAGE
+        );
+        assert!(dir.join("assets/app-1a2b.js.br").is_file());
+        assert!(dir.join("assets/app-1a2b.js.gz").is_file());
+        assert_eq!(pack::installed(&dir).unwrap().version, "build-7");
+
+        // A file that comes down different from its listing: the new pack isn't used, and the
+        // good one stays.
+        let changed = "let a = 2;\n".repeat(300);
+        let listed: [(&str, &[u8]); 2] = [
+            ("index.html", PAGE.as_bytes()),
+            ("assets/app-3c4d.js", changed.as_bytes()),
+        ];
+        let tampered: [(&str, &[u8]); 2] = [
+            ("index.html", PAGE.as_bytes()),
+            ("assets/app-3c4d.js", b"alert('not the app')"),
+        ];
+        let bad = website(&listed, &tampered).await;
+        let refused = pack::fetch(data.path(), &bad).await.unwrap_err();
+        assert!(refused.contains("came down different"), "{refused}");
+        assert!(dir.join("assets/app-1a2b.js").is_file());
+        assert!(!Path::new(&dir.join("assets/app-3c4d.js")).exists());
+    }
+}
