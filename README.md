@@ -17,6 +17,7 @@ yourself.
 2. [What it sends over the internet](#what-it-sends-over-the-internet)
    - [Every connection it opens](#every-connection-it-opens)
    - [What can reach it](#what-can-reach-it)
+   - [The wifi table](#the-wifi-table)
    - [What the paired website knows and can do](#what-the-paired-website-knows-and-can-do)
    - [What Cloudflare can see](#what-cloudflare-can-see)
    - [What players receive, and what they never do](#what-players-receive-and-what-they-never-do)
@@ -63,18 +64,19 @@ yourself.
 ### Every connection it opens
 
 The host makes outgoing connections in exactly these places. There is no other networking code
-in the program: every `reqwest` client is in one of the four files named here, and the tunnel is
+in the program: every `reqwest` client is in one of the five files named here, and the tunnel is
 the only program it starts that talks to the network.
 
 | # | To | When | What is sent | What comes back | Code |
 |---|---|---|---|---|---|
 | 1 | **Cloudflare's tunnel network** (through the official `cloudflared` program) | While hosting | The table traffic of the people at your tables (see [What players receive](#what-players-receive-and-what-they-never-do)) | Their requests | `crates/server/src/tunnel.rs` |
 | 2 | **The paired website**, `POST /api/hosts/pair` | Once, when you pair | This computer's name (you can change it) and the DM key the host made for you | A pairing code to type on the website, then the host key and the shared secret | `crates/server/src/website.rs` (`pair`, `pair_with_link`) |
-| 3 | **The paired website**, `PUT /api/hosts/me` | When the tunnel gets an address, then once a minute | The tunnel address (`https://....trycloudflare.com`), signed in with the host key | OK | `website.rs` (`check_in`) |
+| 3 | **The paired website**, `PUT /api/hosts/me` | When the tunnel gets an address, then once a minute | The tunnel address (`https://....trycloudflare.com`), signed in with the host key | Which internet address the call came from (kept in memory, to tell players on your own home connection from others, see [The wifi table](#the-wifi-table)) | `website.rs` (`check_in`) |
 | 4 | **Its own tunnel address**, `GET /api/health` | When a new tunnel address appears, until it answers (at most about 90 seconds) | Nothing but the request | The host's own name and version | `website.rs` (`answers`) |
 | 5 | **The paired website's front page**, and `https://speed.cloudflare.com/__up` | Once each time hosting starts in the window app (the connection check; the terminal program doesn't run it) | A plain request to the website; **2 MB of zeros** to Cloudflare's public speed test | Whether each answered, and how long the 2 MB took | `crates/server/src/connection.rs` |
 | 6 | **GitHub**, `github.com/cloudflare/cloudflared/releases/download/2026.11.1/...` | Only if `cloudflared` isn't installed: once, the first time you host | Nothing but the download request | The official `cloudflared` file, checked against the SHA-256 written in the code before it is kept | `crates/server/src/cloudflared.rs` |
 | 7 | **A web address you paste** into the picture library | Only when the DM asks for a picture from a web address | Nothing but the request | The picture (12 MB at most, 3 redirects at most, ports 80 and 443 only) | `crates/server/src/web_picture.rs` |
+| 8 | **The paired website**, `GET /host-pack.json` and the files it lists | When hosting starts with the internet, then once a day | Nothing but the requests | The website's own web app (about 3 MB), for [the wifi table](#the-wifi-table); only files that changed are fetched, each checked against the SHA-256 in the list before the new copy replaces the old one | `crates/server/src/pack.rs` |
 
 Every request it makes says `yuki-vtt-server/<version>` as its user agent. No cookies, no
 account details, no identifiers of you or your players are added to any of them.
@@ -91,7 +93,9 @@ ignored and you are asked to pair again.
 ### What can reach it
 
 - **It listens on this computer only:** `127.0.0.1`, port 4610 by default. It does not open a
-  port on your network or your router, and nothing on your wifi can reach it directly.
+  port on your router, and nothing on your wifi can reach it directly, unless you turn on
+  **Play on this wifi** (see [The wifi table](#the-wifi-table)), which adds port 4611 on one
+  home-network address until you turn it off.
 - **Players reach it only through the tunnel.** `cloudflared` makes an outgoing connection to
   Cloudflare and carries the players' requests back to `127.0.0.1:4610`.
 - **Only the paired website's pages may call it from a browser** (CORS, and the live channel
@@ -119,6 +123,38 @@ ignored and you are asked to pair again.
 - **Size limits:** 2 MB for a request, 8 MB for a map picture, 4 MB for a library picture, 25 MB
   for a video map, 10 MB for a video token or music, 1,000 pictures per library. Backups are
   size-checked (256 MB per table) before anything is unpacked.
+
+### The wifi table
+
+**Play on this wifi** (off until you turn it on, in the window or with `--lan`) lets phones and
+a TV in the room play straight to this computer: faster, none of it through your upload, and it
+keeps going when the internet drops. What changes while it's on:
+
+- **One more door: port 4611 on one home-network address** (a private `10.x`, `172.16-31.x` or
+  `192.168.x` address on a wifi or wired adapter, never a VPN or a virtual network). The host
+  follows that address when your router hands out a new one. Turning it off, or quitting, closes
+  it.
+- **It is plain http.** A laptop at home can't get a certificate for its own address, so anyone
+  on the same network could watch the traffic. Use it at home or on a wifi you trust, never on
+  cafe, hotel, school or airport wifi. The window says so the first time on every network.
+- **Its pages come from this computer:** the website's web app, downloaded from the website
+  (connection 8) and served on the wifi with its own Content-Security-Policy. Any address but
+  the table's own page, at the wifi's own address, is refused (`Host` and `Origin` are checked,
+  which also stops DNS rebinding).
+- **Keys of its own:** a phone holds its own token for its seat (only the hash is kept); the DM
+  signs in with a one-time code from the window and gets a wifi key that ends with the wifi.
+  Wifi keys work only on the wifi, and the website's seat tokens and the real DM key are refused
+  there, so a key watched on the wifi is useless from the internet. A phone's token ends after a
+  month without use, with its seat, or with **Sign everyone out of the wifi**.
+- **Nobody gets a seat without proving it:** a one-time pass the website asks for with the
+  player's own seat (through the tunnel, a minute long), or the DM's yes for a phone with no
+  internet. A TV sits down with the room's code, or asks the DM.
+- **The host's own business stays on this computer:** making or deleting tables, the invite,
+  the library folder, pairing and backups can't be reached through the wifi at all.
+- **Firewalls:** on Linux the host checks whether ufw or firewalld is running (without root) and
+  shows the one command that lets your network in; it never runs it. The Windows installer adds
+  a rule for port 4611 on Private networks only when it runs as administrator; otherwise Windows
+  asks the first time.
 
 ### What the paired website knows and can do
 
@@ -199,6 +235,9 @@ data folder** button.
 | `owner-key` | The DM key (readable by your user only) |
 | `website`, `host-key`, `website-secret` | The pairing (readable by your user only) |
 | `start-on-open` | Whether the window app starts hosting when it opens |
+| `Pack/` | The website's web app, for the wifi table (with compressed copies of its text files) |
+| `install-id` | A random id for this data folder, so a phone on the wifi finds this host again after its address changed |
+| `wifi.json` | The wifi table's last network, and the networks you said are home |
 
 Nothing is written anywhere else, except the `yukivtt://` link handler the installer registers.
 Logs go to standard output (the terminal) and are never saved to a file by the host.
@@ -210,13 +249,16 @@ Logs go to standard output (the terminal) and are never saved to a file by the h
 | `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<port>` | The tunnel. `--no-autoupdate` keeps it from updating itself | While hosting |
 | `systemd-inhibit` (Linux), `caffeinate` (macOS); a system call on Windows | Keep the computer from sleeping mid-game | While hosting; let go when you stop |
 | Your file manager | Only when you press an "Open the ... folder" button | On request |
+| `systemctl is-active ufw` / `firewalld` (Linux) | Whether a firewall may keep phones off the wifi table, to say how to let them in (no root needed) | When the window shows **Play on this wifi** |
+| `powershell Get-NetConnectionProfile` (Windows) | Whether Windows calls your network Public, where phones can't join | When the window shows **Play on this wifi** |
 
 ### What it never does
 
 - No analytics, tracking, telemetry, crash reports or "phone home".
 - No automatic updates: it changes only when you install a new version.
 - No ads, no accounts of its own, no payments.
-- It never opens a port on your router or your network.
+- It never opens a port on your router, and opens one on your home network only while **Play
+  on this wifi** is on.
 - It never sends the table to the website, and never sends anything about you or your players
   to anyone but the people at your table (and Cloudflare, which carries the tunnel).
 
@@ -254,6 +296,7 @@ The host stores and checks everything a live table needs; the website draws it.
 | Initiative | Encounters, monsters and players, rolls and rerolls, turns, condition timers, feet moved this turn |
 | Table extras | X-card (anonymous), a DM countdown timer, shared loot list and journal, follow-me view |
 | Hosting | Pairing, the tunnel, check-ins, rate limits, connection check, keep-awake, automatic and manual backups |
+| The wifi table | Play on this wifi: the table on your home network, a QR code for the room and one for the TV, phones signed in by the website or let in by the DM, players' own hit points and conditions, pages that follow the laptop to a new address |
 
 ## How a game night goes
 
@@ -371,6 +414,9 @@ yuki-vtt-server restore <file> [--replace]     bring a backed-up table onto this
 | `--data <folder>` | Where tables and pictures are kept (default `./data`) |
 | `--port <number>` | The port on this computer (default `4610`) |
 | `--tunnel` | Open a Cloudflare quick tunnel so players anywhere can reach this host |
+| `--lan` | Also open the wifi table on this computer's home network (port 4611) |
+| `--lan-adapter <name>` | Which network for `--lan` when there is more than one |
+| `--pack <folder>` | Serve this built web app on the wifi instead of the website's (for trying out a local build) |
 | `--origin <url>` | Another website allowed to use this host; can be given more than once |
 | `--website <url>` | `pair`: the Yuki Char Maker website |
 | `--name <text>` | `pair`: what the website calls this host (default: this computer's name) |
