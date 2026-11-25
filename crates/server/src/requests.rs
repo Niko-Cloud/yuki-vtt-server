@@ -59,8 +59,16 @@ pub fn ask(
     Ok(())
 }
 
-/// Who is waiting at a table, oldest first, as the DM sees them.
+/// Who is waiting at a table, oldest first, as the DM sees them: newcomers, and phones on the
+/// wifi asking for a seat already at the table (`wifi`).
 pub fn waiting(db: &Connection, table_id: &str) -> Result<Vec<Value>> {
+    let mut all = newcomers(db, table_id)?;
+    all.extend(crate::lan::claims(db, table_id)?);
+    all.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
+    Ok(all)
+}
+
+fn newcomers(db: &Connection, table_id: &str) -> Result<Vec<Value>> {
     let mut rows = db.prepare("SELECT id, snapshot, created_at FROM join_requests WHERE table_id = ?1 AND created_at >= ?2 ORDER BY created_at")?;
     let found = rows
         .query_map(params![table_id, ids::now() - WAITS_FOR], |row| {
@@ -89,7 +97,9 @@ pub fn waiting(db: &Connection, table_id: &str) -> Result<Vec<Value>> {
 
 /// Every table's waiting line, for the window app.
 pub fn all_waiting(db: &Connection) -> Result<Vec<Value>> {
-    let mut rows = db.prepare("SELECT DISTINCT r.table_id, t.name FROM join_requests r JOIN tables t ON t.id = r.table_id")?;
+    let mut rows = db.prepare(
+        "SELECT DISTINCT r.table_id, t.name FROM (SELECT table_id FROM join_requests UNION SELECT table_id FROM lan_claims) r JOIN tables t ON t.id = r.table_id",
+    )?;
     let tables = rows
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -118,7 +128,8 @@ pub fn answer(state: &AppState, table_id: &str, request_id: &str, accept: bool) 
             )
             .optional()?;
         let Some((token_hash, player_id, snapshot, _)) = found else {
-            return Ok(false);
+            drop(db);
+            return crate::lan::answer_claim(state, table_id, request_id, accept);
         };
         if accept {
             let seats: i64 = db.query_row(
@@ -199,6 +210,9 @@ pub async fn status(
     let hash = ids::hash(&token);
     if crate::lan::seat_of(&db, &token)?.is_some() {
         return Ok(Json(json!({ "status": "seated" })));
+    }
+    if crate::lan::claim_waiting(&db, &token)? {
+        return Ok(Json(json!({ "status": "waiting" })));
     }
     let waiting: i64 = db.query_row(
         "SELECT COUNT(*) FROM join_requests WHERE token_hash = ?1 AND created_at >= ?2",

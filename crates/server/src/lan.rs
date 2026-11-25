@@ -419,6 +419,200 @@ pub fn same_home(a: IpAddr, b: IpAddr) -> bool {
     }
 }
 
+// Claims nobody answered in a day are forgotten; a table has at most this many waiting.
+const CLAIM_WAITS_MS: i64 = 24 * 60 * 60 * 1000;
+const MOST_CLAIMS: i64 = 10;
+
+#[derive(Deserialize)]
+pub struct Invited {
+    invite: String,
+}
+
+/// `POST /api/lan/seats`, on the wifi: the table the room's code is for, and its seats with a
+/// character (names and classes only, no sheets), for a phone with no internet to pick one.
+pub async fn seats(
+    State(state): State<AppState>,
+    Json(body): Json<Invited>,
+) -> crate::error::Result<Json<Value>> {
+    let db = state.db();
+    let (table_id, name) = crate::seats::table_of_invite(&db, &body.invite)?;
+    let mut rows = db.prepare(
+        "SELECT id, snapshot FROM seats WHERE table_id = ?1 AND kind = 'character' ORDER BY created_at",
+    )?;
+    let seats = rows
+        .query_map([&table_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|(id, text)| {
+            let snapshot: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            json!({
+                "seatId": id,
+                "name": snapshot["summary"]["name"].as_str().unwrap_or("A character"),
+                "classes": snapshot["summary"]["classes"].as_str().unwrap_or(""),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(
+        json!({ "partyId": table_id, "name": name, "seats": seats }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Claim {
+    invite: String,
+    seat_id: String,
+}
+
+/// `POST /api/lan/claim`, on the wifi: a phone asks the DM for a seat already at the table.
+/// It waits with the token it's given, as a newcomer does; on the DM's yes the token is its
+/// wifi token for the seat.
+pub async fn claim(
+    State(state): State<AppState>,
+    Json(body): Json<Claim>,
+) -> crate::error::Result<(StatusCode, Json<Value>)> {
+    let token = secret();
+    let table_id = {
+        let db = state.db();
+        let (table_id, _) = crate::seats::table_of_invite(&db, &body.invite)?;
+        let now = crate::ids::now();
+        db.execute(
+            "DELETE FROM lan_claims WHERE created_at < ?1",
+            [now - CLAIM_WAITS_MS],
+        )?;
+        let known: Option<String> = db
+            .query_row(
+                "SELECT id FROM seats WHERE id = ?1 AND table_id = ?2 AND kind = 'character'",
+                [&body.seat_id, &table_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if known.is_none() {
+            return Err(AppError::not_found(
+                "That seat isn't at this table any more",
+            ));
+        }
+        let waiting: i64 = db.query_row(
+            "SELECT COUNT(*) FROM lan_claims WHERE table_id = ?1",
+            [&table_id],
+            |row| row.get(0),
+        )?;
+        if waiting >= MOST_CLAIMS {
+            return Err(AppError::forbidden(
+                "Too many people are waiting: ask the DM to answer them first",
+            ));
+        }
+        db.execute(
+            "INSERT INTO lan_claims (id, table_id, seat_id, token_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![crate::ids::id(), table_id, body.seat_id, crate::ids::hash(&token), now],
+        )?;
+        table_id
+    };
+    state.events.changed(&table_id);
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            json!({ "partyId": table_id, "seatId": body.seat_id, "seatToken": token, "waiting": true }),
+        ),
+    ))
+}
+
+/// The phones waiting at a table for a seat, as the DM sees them.
+pub fn claims(db: &Connection, table_id: &str) -> crate::error::Result<Vec<Value>> {
+    let mut rows = db.prepare(
+        "SELECT c.id, s.snapshot, c.created_at FROM lan_claims c JOIN seats s ON s.id = c.seat_id WHERE c.table_id = ?1 AND c.created_at >= ?2 ORDER BY c.created_at",
+    )?;
+    let found = rows
+        .query_map(
+            params![table_id, crate::ids::now() - CLAIM_WAITS_MS],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(found
+        .into_iter()
+        .map(|(id, text, at)| {
+            let snapshot: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            json!({
+                "id": id,
+                "name": snapshot["summary"]["name"].as_str().unwrap_or("A character"),
+                "classes": snapshot["summary"]["classes"].as_str().unwrap_or(""),
+                "account": true,
+                "wifi": true,
+                "at": crate::ids::iso(at),
+            })
+        })
+        .collect())
+}
+
+/// Whether a token is a phone's claim still waiting for the DM.
+pub fn claim_waiting(db: &Connection, token: &str) -> rusqlite::Result<bool> {
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM lan_claims WHERE token_hash = ?1 AND created_at >= ?2",
+        params![crate::ids::hash(token), crate::ids::now() - CLAIM_WAITS_MS],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// The DM's answer to a phone's claim. False when no claim had that id.
+pub fn answer_claim(
+    state: &AppState,
+    table_id: &str,
+    claim_id: &str,
+    accept: bool,
+) -> crate::error::Result<bool> {
+    {
+        let db = state.db();
+        let found: Option<(String, String)> = db
+            .query_row(
+                "SELECT seat_id, token_hash FROM lan_claims WHERE table_id = ?1 AND id = ?2",
+                [table_id, claim_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((seat_id, token_hash)) = found else {
+            return Ok(false);
+        };
+        if accept {
+            db.execute(
+                "INSERT INTO lan_tokens (token_hash, seat_id, table_id, created_at, used_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![token_hash, seat_id, table_id, crate::ids::now()],
+            )?;
+        }
+        db.execute("DELETE FROM lan_claims WHERE id = ?1", [claim_id])?;
+    }
+    state.events.changed(table_id);
+    Ok(true)
+}
+
+/// `POST /api/lan/screen`, on the wifi: a TV sits down as a screen with the room's code, as
+/// the website's screen link does, and gets a wifi token.
+pub async fn screen(
+    State(state): State<AppState>,
+    Json(body): Json<Invited>,
+) -> crate::error::Result<(StatusCode, Json<Value>)> {
+    let (table_id, seat_id, token) = {
+        let db = state.db();
+        // The seat's own website token is never handed out: the TV only holds a wifi one.
+        let (table_id, seat_id, _) = crate::seats::sit_screen(&db, &body.invite)?;
+        let token = give_token(&db, &table_id, &seat_id)?;
+        (table_id, seat_id, token)
+    };
+    state.events.changed(&table_id);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "partyId": table_id, "seatId": seat_id, "seatToken": token, "screen": true })),
+    ))
+}
+
 /// What the host keeps about the wifi while it runs.
 #[derive(Clone, Default)]
 pub struct Lan {

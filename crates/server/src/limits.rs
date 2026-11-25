@@ -48,7 +48,12 @@ impl Kind {
         if upload {
             Kind::Upload
         } else if method == Method::POST
-            && (path.starts_with("/api/join/") || path == "/api/tables")
+            && (path.starts_with("/api/join/")
+                || path == "/api/tables"
+                || path == "/api/lan/claim"
+                || path == "/api/lan/screen"
+                || path == "/api/lan/dm"
+                || path == "/api/lan/pass/use")
         {
             Kind::Join
         } else if method == Method::POST && path.ends_with("/mark") {

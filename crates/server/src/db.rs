@@ -198,6 +198,18 @@ const STEPS: &[&str] = &[
     );
     CREATE INDEX lan_passes_by_seat ON lan_passes(seat_id);
 "#,
+    // A phone on the wifi with no internet asking for a seat already at the table, until the
+    // DM says yes: its token becomes the phone's wifi token then.
+    r#"
+    CREATE TABLE lan_claims (
+        id TEXT PRIMARY KEY,
+        table_id TEXT NOT NULL REFERENCES tables(id) ON DELETE CASCADE,
+        seat_id TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX lan_claims_by_table ON lan_claims(table_id, created_at);
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

@@ -224,4 +224,8 @@ fn api() -> Router<AppState> {
         .route("/lan/pass", post(lan::make_pass))
         .route("/lan/pass/use", post(lan::use_pass))
         .route("/lan/where", get(lan::where_is))
+        // A phone with no internet: the table's seats, asking the DM for one; a TV.
+        .route("/lan/seats", post(lan::seats))
+        .route("/lan/claim", post(lan::claim))
+        .route("/lan/screen", post(lan::screen))
 }

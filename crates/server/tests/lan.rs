@@ -643,3 +643,175 @@ mod passes {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
+
+mod offline {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_phone_with_no_internet_asks_for_its_seat_and_the_dm_says_yes() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (seat, _) = join(&app, &t.invite, "Mira", "user-2").await;
+        let (status, listed) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/seats",
+            &[],
+            Some(json!({ "invite": t.invite })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed["partyId"], t.id.as_str());
+        assert_eq!(listed["seats"][0]["seatId"], seat.as_str());
+        assert_eq!(listed["seats"][0]["name"], "Mira");
+        assert!(listed["seats"][0].get("sheet").is_none());
+
+        let (status, asked) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/claim",
+            &[],
+            Some(json!({ "invite": t.invite, "seatId": seat })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{asked}");
+        let token = asked["seatToken"].as_str().unwrap().to_string();
+        let (_, status) = wifi_call(
+            &wifi,
+            "GET",
+            "/seat/status",
+            &[("x-seat-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(status["status"], "waiting");
+        let path = format!("/tables/{}", t.id);
+        let (status, _) = wifi_call(&wifi, "GET", &path, &[("x-seat-token", &token)], None).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "not in until the DM says yes"
+        );
+
+        // The DM sees it with the others waiting, and lets the phone in.
+        let waiting = yuki_vtt_server::requests::waiting(&state.db(), &t.id).unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0]["wifi"], true);
+        assert_eq!(waiting[0]["name"], "Mira");
+        let claim = waiting[0]["id"].as_str().unwrap();
+        let (status, _) = call(
+            &app,
+            As::Dm,
+            "POST",
+            &format!("/tables/{}/requests/{claim}/accept", t.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, status) = wifi_call(
+            &wifi,
+            "GET",
+            "/seat/status",
+            &[("x-seat-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(status["status"], "seated");
+        let (status, view) =
+            wifi_call(&wifi, "GET", &path, &[("x-seat-token", &token)], None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["you"]["seatIds"][0], seat.as_str());
+    }
+
+    #[tokio::test]
+    async fn turned_away_or_with_a_wrong_code_the_phone_gets_nothing() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (seat, _) = join(&app, &t.invite, "Mira", "user-2").await;
+        let (status, _) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/seats",
+            &[],
+            Some(json!({ "invite": "not-the-code" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, asked) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/claim",
+            &[],
+            Some(json!({ "invite": t.invite, "seatId": seat })),
+        )
+        .await;
+        let token = asked["seatToken"].as_str().unwrap().to_string();
+        let claim = yuki_vtt_server::requests::waiting(&state.db(), &t.id).unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        yuki_vtt_server::requests::answer(&state, &t.id, &claim, false).unwrap();
+        let (status, _) = wifi_call(
+            &wifi,
+            "GET",
+            "/seat/status",
+            &[("x-seat-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A seat from another table isn't offered.
+        let other = table(&app).await;
+        let (other_seat, _) = join(&app, &other.invite, "Tobin", "user-3").await;
+        let (status, _) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/claim",
+            &[],
+            Some(json!({ "invite": t.invite, "seatId": other_seat })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_tv_sits_down_as_a_screen_with_the_rooms_code() {
+        let (app, state) = host_and_state();
+        let wifi = wifi_of(&state);
+        let t = table(&app).await;
+        let (status, sat) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/screen",
+            &[],
+            Some(json!({ "invite": t.invite })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{sat}");
+        let token = sat["seatToken"].as_str().unwrap();
+        assert!(token.starts_with("w."));
+        let (status, view) = wifi_call(
+            &wifi,
+            "GET",
+            &format!("/tables/{}", t.id),
+            &[("x-seat-token", token)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["you"]["screen"], true);
+        // It isn't offered as a seat to claim.
+        let (_, listed) = wifi_call(
+            &wifi,
+            "POST",
+            "/lan/seats",
+            &[],
+            Some(json!({ "invite": t.invite })),
+        )
+        .await;
+        assert_eq!(listed["seats"].as_array().unwrap().len(), 0);
+    }
+}
