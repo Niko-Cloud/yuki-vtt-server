@@ -18,6 +18,8 @@ pub struct Options {
     pub tunnel: bool,
     /// Websites allowed to use the host, beside the paired one.
     pub origins: Vec<String>,
+    /// A built web app to serve on the wifi instead of the one fetched from the website.
+    pub pack: Option<PathBuf>,
 }
 
 /// A host that is on. Dropping it without `stop` still closes the tunnel.
@@ -29,6 +31,8 @@ pub struct Running {
     stop: Option<oneshot::Sender<()>>,
     server: JoinHandle<()>,
     helpers: Vec<JoinHandle<()>>,
+    // The wifi table, while it's on.
+    wifi: Option<crate::lan::Listener>,
     // The computer stays awake while this is held: until the host stops.
     _awake: crate::awake::Awake,
 }
@@ -42,6 +46,18 @@ pub fn owner_key(data: &Path) -> std::io::Result<String> {
     let key = ids::secret();
     secrets::write(&path, &key)?;
     Ok(key)
+}
+
+/// This data folder's install id, made on the first start and kept: how a page that lost the
+/// wifi table knows it found this host again, and not another one on the same network.
+pub fn install_id(data: &Path) -> std::io::Result<String> {
+    let path = data.join("install-id");
+    if let Some(id) = secrets::read(&path)? {
+        return Ok(id);
+    }
+    let id = ids::id();
+    secrets::write(&path, &id)?;
+    Ok(id)
 }
 
 /// Switches the host on. It listens on this computer only; players come in through the
@@ -83,6 +99,13 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
             data_dir: options.data.clone(),
         },
     );
+    state.lan.set_install_id(
+        install_id(&options.data).map_err(problem("Couldn't keep the install id"))?,
+    );
+    state.lan.set_pack_dir(options.pack.clone());
+    state
+        .lan
+        .set_website(paired.as_ref().map(|(site, _)| site.clone()));
     let address = SocketAddr::from(([127, 0, 0, 1], options.port));
     let listener = tokio::net::TcpListener::bind(address)
         .await
@@ -101,6 +124,10 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
         // Each table is copied now and then, so a bad night or a broken disk loses little.
         crate::backup::schedule(options.data.clone()),
     ];
+    // The wifi table's pages come from the website, kept fresh while there's internet.
+    if let (Some((site, _)), None) = (&paired, &options.pack) {
+        helpers.push(crate::pack::keep_fresh(options.data.clone(), site.clone()));
+    }
     let tunnel_address = if options.tunnel {
         let program =
             tunnel::find(&options.data).ok_or("The tunnel needs the cloudflared program")?;
@@ -108,7 +135,12 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
         helpers.push(task);
         // The website learns each new address, so the DM's invite links keep working.
         if let Some((site, key)) = paired {
-            helpers.push(website::check_in(site, key, address.clone()));
+            helpers.push(website::check_in(
+                site,
+                key,
+                address.clone(),
+                state.lan.clone(),
+            ));
         }
         Some(address)
     } else {
@@ -138,6 +170,7 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
         stop: Some(stop),
         server,
         helpers,
+        wifi: None,
         _awake: crate::awake::keep_awake(),
     })
 }
@@ -150,8 +183,34 @@ impl Running {
             .and_then(|address| address.borrow().clone())
     }
 
+    /// Opens the wifi table on one of this computer's networks (an adapter from
+    /// `lan::networks`), and answers where it listens.
+    pub async fn open_wifi(&mut self, adapter: &str) -> Result<SocketAddr, String> {
+        self.close_wifi().await;
+        let listener =
+            crate::lan::Listener::open(self.state.clone(), adapter.to_string(), crate::lan::PORT)
+                .await?;
+        self.wifi = Some(listener);
+        self.state
+            .lan
+            .address()
+            .ok_or_else(|| "The wifi table closed again".to_string())
+    }
+
+    /// Closes the wifi table; the DM's wifi keys end with it.
+    pub async fn close_wifi(&mut self) {
+        if let Some(wifi) = self.wifi.take() {
+            wifi.close().await;
+        }
+    }
+
+    pub fn wifi_on(&self) -> bool {
+        self.wifi.is_some()
+    }
+
     /// Switches the host off: the tunnel closes, open screens are let go, the port is freed.
     pub async fn stop(mut self) {
+        self.close_wifi().await;
         for helper in self.helpers.drain(..) {
             helper.abort();
         }
@@ -177,7 +236,7 @@ impl Drop for Running {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableCard {
     pub id: String,

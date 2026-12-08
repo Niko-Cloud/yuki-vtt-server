@@ -16,6 +16,11 @@ Options:
   --port <number>     the port on this computer (default: 4610)
   --tunnel            open a Cloudflare quick tunnel so players anywhere can reach
                       this host (cloudflared is downloaded on first use)
+  --lan               also open the wifi table on this computer's home network
+                      (port 4611), so phones and a TV in the room play straight to it
+  --lan-adapter <name>  which network for --lan when there is more than one
+  --pack <folder>     serve this built web app on the wifi instead of the website's
+                      (for trying out a local build)
   --origin <url>      another website allowed to use this host; the paired one always is
                       (can be given more than once; also YUKI_VTT_ORIGINS, comma separated)
   --website <url>     pair: the Yuki Char Maker website, like https://yuki.example
@@ -32,6 +37,9 @@ struct Options {
     port: u16,
     origins: Vec<String>,
     tunnel: bool,
+    lan: bool,
+    lan_adapter: Option<String>,
+    pack: Option<PathBuf>,
     website: Option<String>,
     name: Option<String>,
 }
@@ -46,6 +54,9 @@ fn options() -> Result<Options, String> {
         port: 4610,
         origins: Vec::new(),
         tunnel: false,
+        lan: false,
+        lan_adapter: None,
+        pack: None,
         website: None,
         name: None,
     };
@@ -88,6 +99,12 @@ fn options() -> Result<Options, String> {
             }
             "--origin" => options.origins.push(value()?),
             "--tunnel" => options.tunnel = true,
+            "--lan" => options.lan = true,
+            "--pack" => options.pack = Some(PathBuf::from(value()?)),
+            "--lan-adapter" => {
+                options.lan = true;
+                options.lan_adapter = Some(value()?);
+            }
             "--website" => options.website = Some(value()?),
             "--name" => options.name = Some(value()?),
             "--replace" => options.replace = true,
@@ -168,13 +185,37 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         println!("Getting cloudflared for the tunnel...");
         cloudflared::download(&options.data).await?;
     }
-    let running = host::start(host::Options {
+    let mut running = host::start(host::Options {
         data: options.data,
         port: options.port,
         tunnel: options.tunnel,
         origins: options.origins,
+        pack: options.pack,
     })
     .await?;
+    if options.lan {
+        let networks = yuki_vtt_server::lan::networks();
+        let adapter = match &options.lan_adapter {
+            Some(name) => name.clone(),
+            None if networks.len() == 1 => networks[0].adapter.clone(),
+            None if networks.is_empty() => {
+                return Err("No home network to open the wifi table on".into());
+            }
+            None => {
+                let names: Vec<String> = networks
+                    .iter()
+                    .map(|n| format!("{} ({}, {})", n.adapter, n.label, n.address))
+                    .collect();
+                return Err(format!(
+                    "More than one network: pick one with --lan-adapter: {}",
+                    names.join(", ")
+                )
+                .into());
+            }
+        };
+        let address = running.open_wifi(&adapter).await?;
+        println!("Wifi table on http://{address}");
+    }
     stopped().await;
     running.stop().await;
     Ok(())

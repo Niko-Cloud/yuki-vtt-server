@@ -48,7 +48,13 @@ impl Kind {
         if upload {
             Kind::Upload
         } else if method == Method::POST
-            && (path.starts_with("/api/join/") || path == "/api/tables")
+            && (path.starts_with("/api/join/")
+                || path == "/api/tables"
+                || path == "/api/lan/claim"
+                || path == "/api/lan/screen"
+                || path == "/api/lan/dm"
+                || path == "/api/lan/pass/use"
+                || path == "/api/lan/move")
         {
             Kind::Join
         } else if method == Method::POST && path.ends_with("/mark") {
@@ -94,16 +100,21 @@ pub fn visitor(request: &Request) -> String {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0.ip());
+    client(request.headers(), peer).unwrap_or_else(|| "local".into())
+}
+
+/// Who is asking, from the headers and the connection's own address: Cloudflare's word for
+/// it only from this computer (where the tunnel arrives), the address itself otherwise.
+pub fn client(headers: &axum::http::HeaderMap, peer: Option<std::net::IpAddr>) -> Option<String> {
     let from_tunnel = peer.is_none_or(|ip| ip.is_loopback());
-    let forwarded = request
-        .headers()
+    let forwarded = headers
         .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
         .filter(|_| from_tunnel);
     match (forwarded, peer) {
-        (Some(ip), _) => ip.to_string(),
-        (None, Some(ip)) => ip.to_string(),
-        (None, None) => "local".into(),
+        (Some(ip), _) => Some(ip.to_string()),
+        (None, Some(ip)) => Some(ip.to_string()),
+        (None, None) => None,
     }
 }
 

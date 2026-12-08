@@ -5,7 +5,9 @@
 
 use crate::access::{self, Credentials};
 use crate::error::{AppError, Result};
+use crate::lan::Door;
 use crate::state::AppState;
+use axum::Extension;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -92,6 +94,16 @@ impl Events {
             .send(json!({ "type": "view", "view": view }).to_string());
     }
 
+    /// A seat's page moved onto the wifi table with a pass: the page it came from hears it, to
+    /// let go of the table there. No seat is the DM's (only those who run the table hear it).
+    pub fn moved(&self, table_id: &str, seat_id: Option<&str>) {
+        let event = json!({ "type": "moved", "seatId": seat_id, "dm": seat_id.is_none() });
+        let _ = self.channel(table_id).send(format!(
+            "{FOR_SOME}{}{FOR_SOME}{event}",
+            seat_id.unwrap_or("")
+        ));
+    }
+
     /// Someone pressed the X-card: every screen shows it at once, with no name.
     pub fn xcard(&self, table_id: &str) {
         let _ = self
@@ -124,25 +136,34 @@ pub async fn open(
     Path(table_id): Path<String>,
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
+    Extension(door): Extension<Door>,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response> {
     // WebSockets skip the browser's cross-site check, so the host makes its own: only the
     // paired website's pages may open one. (A program that sends no Origin still needs a pass or a seat.)
+    // The wifi door has checked already that it's the wifi table's own page.
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    if origin.is_some_and(|origin| {
-        !state
-            .config
-            .allowed_origins
-            .iter()
-            .any(|allowed| allowed == origin)
-    }) {
+    if door == Door::Tunnel
+        && origin.is_some_and(|origin| {
+            !state
+                .config
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == origin)
+        })
+    {
         return Err(AppError::forbidden("This website may not use this host"));
     }
     let credentials = Credentials::from(&headers, query.pass);
     let access = access::at_table(&state, &table_id, &credentials)?;
+    // Who has the table open, and which way, for the DM's window while it's open.
+    let here = state.lan.connected(door, &table_id, &access.name);
     let (runs, seats) = (access.runs(), access.seat_ids);
     let events = state.events.listen(&table_id);
-    Ok(upgrade.on_upgrade(move |socket| stream(socket, events, runs, seats)))
+    Ok(upgrade.on_upgrade(move |socket| async move {
+        stream(socket, events, runs, seats).await;
+        drop(here);
+    }))
 }
 
 // Around the seats an event is for (whoever runs the table gets it too), before the event;

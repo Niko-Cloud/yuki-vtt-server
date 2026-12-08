@@ -60,7 +60,7 @@ fn is_local(host: &str) -> bool {
     }
 }
 
-fn client() -> reqwest::Client {
+pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("yuki-vtt-server/", env!("CARGO_PKG_VERSION")))
@@ -265,6 +265,7 @@ pub fn check_in(
     website: String,
     host_key: String,
     mut address: watch::Receiver<Option<String>>,
+    lan: crate::lan::Lan,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let http = client();
@@ -289,7 +290,17 @@ pub fn check_in(
                     .send()
                     .await;
                 match sent {
-                    Ok(response) if response.status().is_success() => {}
+                    // The website says which internet address the call came from: how the host
+                    // knows a player is on its own home connection (in the room).
+                    Ok(response) if response.status().is_success() => {
+                        let seen = response
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()
+                            .and_then(|body| body["seenFrom"].as_str().map(str::to_string))
+                            .and_then(|ip| ip.parse().ok());
+                        lan.set_public_ip(seen);
+                    }
                     Ok(response) => tracing::warn!(
                         "the website didn't take the address: {}",
                         refusal(response).await

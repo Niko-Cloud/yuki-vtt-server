@@ -121,10 +121,16 @@ impl Credentials {
         }
     }
 
+    /// The DM: their key, or a wifi key they signed in with on the wifi table (which only
+    /// the wifi door lets through).
     pub fn is_owner(&self, state: &AppState) -> bool {
-        self.key
-            .as_deref()
-            .is_some_and(|key| ids::hash(key) == state.config.owner_key_hash)
+        self.key.as_deref().is_some_and(|key| {
+            if crate::lan::is_wifi_secret(key) {
+                state.lan.is_dm_key(key)
+            } else {
+                ids::hash(key) == state.config.owner_key_hash
+            }
+        })
     }
 }
 
@@ -203,15 +209,19 @@ pub fn at_table(state: &AppState, table_id: &str, credentials: &Credentials) -> 
         });
     }
     // A seat by its token, or by its pass; a seat the DM removed takes its passes with it.
-    let (column, value) = match (&credentials.seat, held.flatten()) {
-        (Some(token), _) => ("token_hash", ids::hash(token)),
-        (None, Some(seat_id)) => ("id", seat_id),
+    // The token's seat (a website one, or a phone's wifi one) must be at this table.
+    let seat_id = match (&credentials.seat, held.flatten()) {
+        (Some(token), _) => match crate::lan::seat_of(&db, token)? {
+            Some((seat, table)) if table == table_id => seat,
+            _ => return Err(missing()),
+        },
+        (None, Some(seat_id)) => seat_id,
         (None, None) => return Err(missing()),
     };
     let seat: Option<(String, String, String, String, String)> = db
         .query_row(
-            &format!("SELECT id, role, permissions, snapshot, kind FROM seats WHERE table_id = ?1 AND {column} = ?2"),
-            [table_id, &value],
+            "SELECT id, role, permissions, snapshot, kind FROM seats WHERE table_id = ?1 AND id = ?2",
+            [table_id, &seat_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;

@@ -16,9 +16,11 @@ pub mod events;
 pub mod fog;
 pub mod host;
 pub mod ids;
+pub mod lan;
 pub mod library;
 pub mod limits;
 pub mod maps;
+pub mod pack;
 pub mod passages;
 pub mod pictures;
 pub mod play;
@@ -59,6 +61,7 @@ fn compression() -> CompressionLayer<impl Predicate> {
     CompressionLayer::new().compress_when(predicate)
 }
 
+/// The host as the tunnel reaches it: the website's pages, from anywhere.
 pub fn app(state: AppState) -> Router {
     let origins: Vec<HeaderValue> = state
         .config
@@ -82,7 +85,40 @@ pub fn app(state: AppState) -> Router {
             HeaderName::from_static("x-seat-token"),
         ]);
 
-    let api = Router::new()
+    Router::new()
+        .nest("/api", api())
+        .layer(axum::middleware::from_fn_with_state(
+            limits::Limits::default(),
+            limits::check,
+        ))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(cors)
+        .layer(compression())
+        .layer(axum::middleware::from_fn(lan::tunnel_door))
+        .with_state(state)
+}
+
+/// The host as the wifi reaches it: its own pages, served from this computer, on the DM's
+/// home network. The same routes; no cross-site calls, since the pages are the host's own.
+pub fn wifi_app(state: AppState) -> Router {
+    Router::new()
+        .nest("/api", api())
+        .fallback(pack::serve)
+        .layer(axum::middleware::from_fn_with_state(
+            limits::Limits::default(),
+            limits::check,
+        ))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(compression())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            lan::wifi_door,
+        ))
+        .with_state(state)
+}
+
+fn api() -> Router<AppState> {
+    Router::new()
         .route("/health", get(|| async { axum::Json(json!({ "ok": true, "app": "yuki-vtt-server", "version": env!("CARGO_PKG_VERSION") })) }))
         .route("/tables", get(tables::list).post(tables::create))
         .route("/tables/{id}", get(play::view).patch(tables::rename).delete(tables::delete))
@@ -180,16 +216,20 @@ pub fn app(state: AppState) -> Router {
         .route("/seat/status", get(requests::status))
         .route("/join/{invite}", get(seats::invite).post(seats::join))
         .route("/join/{invite}/screen", post(seats::join_screen))
-        .route("/seat", get(seats::pull).put(seats::push).delete(seats::leave));
-
-    Router::new()
-        .nest("/api", api)
-        .layer(axum::middleware::from_fn_with_state(
-            limits::Limits::default(),
-            limits::check,
-        ))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(cors)
-        .layer(compression())
-        .with_state(state)
+        .route("/seat", get(seats::pull).put(seats::push).delete(seats::leave))
+        // The wifi table's own: the DM's sign-in with the window's code.
+        .route("/lan/dm", post(lan::dm_sign_in).delete(lan::dm_sign_out))
+        // Onto the wifi table from a page that holds a seat: made through the tunnel, used on
+        // the wifi; and where the wifi table is.
+        .route("/lan/pass", post(lan::make_pass))
+        .route("/lan/pass/use", post(lan::use_pass))
+        .route("/lan/where", get(lan::where_is))
+        // A phone with no internet: the table's seats, asking the DM for one; a TV.
+        .route("/lan/seats", post(lan::seats))
+        .route("/lan/claim", post(lan::claim))
+        .route("/lan/screen", post(lan::screen))
+        .route("/lan/shown", get(lan::shown))
+        // After the laptop's address changed: which host this is, and moving a seat here.
+        .route("/lan/hello", get(lan::hello))
+        .route("/lan/move", post(lan::move_seat))
 }

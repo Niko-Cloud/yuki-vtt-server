@@ -32,6 +32,8 @@ pub struct AppState {
     /// Opens a folder, or shows a file in its folder, on this computer's screen. Tests swap it
     /// for one that only notes what it was asked.
     pub show_on_screen: ShowOnScreen,
+    /// The wifi table: where it listens, the DM's wifi keys.
+    pub lan: crate::lan::Lan,
 }
 
 pub type ShowOnScreen = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
@@ -55,6 +57,7 @@ impl AppState {
             versions: ViewVersions::default(),
             skipped: Arc::default(),
             show_on_screen: Arc::new(show_on_screen),
+            lan: crate::lan::Lan::default(),
         }
     }
 

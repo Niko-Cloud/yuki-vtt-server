@@ -173,6 +173,48 @@ const STEPS: &[&str] = &[
     r#"
     ALTER TABLE assets ADD COLUMN grid TEXT;
 "#,
+    // Phones on the wifi table hold their own token for a seat, beside the website's one:
+    // only its hash, and when it was last used (one unused for a month ends).
+    r#"
+    CREATE TABLE lan_tokens (
+        token_hash TEXT PRIMARY KEY,
+        seat_id TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+        table_id TEXT NOT NULL REFERENCES tables(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        used_at INTEGER NOT NULL
+    );
+    CREATE INDEX lan_tokens_by_seat ON lan_tokens(seat_id);
+"#,
+    // One-time passes onto the wifi table, made through the tunnel by a page that already
+    // holds a seat (or by the DM): a minute long, or twelve hours for a standby one a page keeps
+    // in case the internet drops. A null seat is the DM's.
+    r#"
+    CREATE TABLE lan_passes (
+        pass_hash TEXT PRIMARY KEY,
+        table_id TEXT NOT NULL REFERENCES tables(id) ON DELETE CASCADE,
+        seat_id TEXT REFERENCES seats(id) ON DELETE CASCADE,
+        standby INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX lan_passes_by_seat ON lan_passes(seat_id);
+"#,
+    // A phone on the wifi with no internet asking for a seat already at the table, until the
+    // DM says yes: its token becomes the phone's wifi token then.
+    r#"
+    CREATE TABLE lan_claims (
+        id TEXT PRIMARY KEY,
+        table_id TEXT NOT NULL REFERENCES tables(id) ON DELETE CASCADE,
+        seat_id TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX lan_claims_by_table ON lan_claims(table_id, created_at);
+"#,
+    // A pass made to move a page to the laptop's new address ends the token (or DM key) it was
+    // made with, by hash, once used.
+    r#"
+    ALTER TABLE lan_passes ADD COLUMN ends_token TEXT;
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

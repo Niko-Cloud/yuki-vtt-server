@@ -4,11 +4,12 @@
 use crate::access::{self, Credentials, PERMISSIONS};
 use crate::error::{AppError, Result};
 use crate::ids;
+use crate::lan::Door;
 use crate::snapshot::Snapshot;
 use crate::state::AppState;
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::{Extension, Json};
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -226,15 +227,10 @@ pub async fn seat_pass(
     let token = credentials(&headers)
         .seat
         .ok_or_else(|| AppError::not_found(format!("No table with id {id}")))?;
-    let seat: Option<String> = state
-        .db()
-        .query_row(
-            "SELECT id FROM seats WHERE table_id = ?1 AND token_hash = ?2",
-            [&id, &ids::hash(&token)],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let seat = seat.ok_or_else(|| AppError::not_found(format!("No table with id {id}")))?;
+    let seat = crate::lan::seat_of(&state.db(), &token)?
+        .filter(|(_, table)| *table == id)
+        .map(|(seat, _)| seat)
+        .ok_or_else(|| AppError::not_found(format!("No table with id {id}")))?;
     let (pass, expires) = access::media_pass(&state, &id, Some(&seat));
     Ok(Json(json!({
         "pass": pass,
@@ -424,14 +420,21 @@ pub async fn unban(
 }
 
 /// `POST /api/tables/{id}/seats/{seat}/change`: damage, healing, temporary hit points or
-/// conditions from the DM. The player's sheet picks the new play state up from its seat.
+/// conditions from the DM. The player's sheet picks the new play state up from its seat. On
+/// the wifi table a player makes these changes to their own seat too: their sheet's saves go
+/// through the website, which a night with no internet doesn't have.
 pub async fn change(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(door): Extension<Door>,
     Path((id, seat)): Path<(String, String)>,
     Json(change): Json<TableChange>,
 ) -> Result<Json<Value>> {
-    access::runner(&state, &id, &credentials(&headers))?;
+    let access = access::at_table(&state, &id, &credentials(&headers))?;
+    let own = door == Door::Wifi && !access.screen && access.seat_ids.contains(&seat);
+    if !access.runs() && !own {
+        return Err(AppError::forbidden("Only the DM can do that"));
+    }
     match &change {
         TableChange::Damage { amount }
         | TableChange::Heal { amount }
@@ -464,10 +467,16 @@ pub async fn change(
         let sheet = snapshot.rules_sheet().ok_or_else(|| {
             AppError::conflict(format!("{} has no sheet yet", snapshot.summary.name))
         })?;
+        let before = snapshot.facts.clone();
         snapshot.set_state(hit_points::apply(&snapshot.state(), sheet, &change));
         // The DM's own change isn't the player's: the facts the next save is compared with
         // have it already.
         snapshot.refresh_table_facts();
+        // A player's own change on the wifi is noted for the DM, as a save from their sheet is.
+        if !access.runs() {
+            let noted = yuki_vtt_rules::changes::changes(&before, &snapshot.facts);
+            crate::play::note_changes(&db, &id, &snapshot.summary.name, noted)?;
+        }
         db.execute(
             "UPDATE seats SET snapshot = ?3, updated_at = ?4 WHERE table_id = ?1 AND id = ?2",
             params![id, seat, serde_json::to_string(&snapshot)?, ids::now()],
