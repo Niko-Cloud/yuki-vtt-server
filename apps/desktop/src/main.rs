@@ -526,6 +526,53 @@ fn open_network_settings(app: AppHandle) -> Result<(), String> {
         .map_err(|error| format!("Couldn't open the settings: {error}"))
 }
 
+/// Linux: lets this network's phones through the firewall, with the app's own pkexec command,
+/// which asks for the password in a window. Nothing to paste in a terminal mid-game.
+#[tauri::command]
+async fn fix_firewall(shared: State<'_, Shared>) -> Result<(), String> {
+    let command = {
+        let running = shared.running.lock().await;
+        let notes = shared
+            .notes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let tables = host::tables(&shared.data).unwrap_or_default();
+        match wifi_status(&shared, running.as_ref(), &notes, &tables).firewall {
+            Some(setup::Firewall::Linux { commands, .. }) => commands.into_iter().nth(1),
+            _ => None,
+        }
+    };
+    let Some(command) = command else {
+        return Err("There is no firewall here to change.".into());
+    };
+    let ran = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("sh")
+            .args(["-c", &command])
+            .status()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let problem = match ran {
+        Ok(status) if status.success() => None,
+        // pkexec's own codes: the password window was closed, or there is no polkit agent.
+        Ok(status) if status.code() == Some(126) => {
+            Some("The firewall wasn't changed: the password window was closed.".to_string())
+        }
+        Ok(status) if status.code() == Some(127) => Some(
+            "This computer can't ask for the password in a window. Use the terminal line under \
+             Do it by hand."
+                .to_string(),
+        ),
+        Ok(_) => Some(
+            "The firewall wasn't changed. Try the terminal line under Do it by hand.".to_string(),
+        ),
+        Err(error) => Some(format!("Couldn't change the firewall: {error}")),
+    };
+    note(&shared, |n| n.problem = problem.clone());
+    problem.map_or(Ok(()), Err)
+}
+
 #[tauri::command]
 async fn start_hosting(app: AppHandle) -> Result<(), String> {
     start(&app).await
@@ -1047,7 +1094,8 @@ fn main() {
             wifi_open_table,
             wifi_sign_everyone_out,
             open_table_page,
-            open_network_settings
+            open_network_settings,
+            fix_firewall
         ])
         .setup(|app| {
             let data = app.path().app_data_dir()?;
