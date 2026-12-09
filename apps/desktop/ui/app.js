@@ -9,14 +9,16 @@ let busy = false;
 function draw(status) {
   latest = status;
   const working = status.starting || busy;
-  $('dot').className = working ? 'dot is-busy' : status.hosting ? 'dot is-on' : 'dot';
+  $('dot').setAttribute(
+    'class',
+    working ? 'dot is-busy' : status.hosting ? 'dot is-on' : 'dot',
+  );
   if (status.starting) {
     $('state-title').textContent = 'Starting...';
     $('state-note').textContent = 'The first start gets the tunnel program, which takes a moment.';
   } else if (status.hosting && status.address) {
     $('state-title').textContent = 'Hosting is on';
-    const screens = status.screens === 1 ? '1 screen has' : `${status.screens} screens have`;
-    $('state-note').textContent = `Players can join from the website. ${screens} a table open.`;
+    $('state-note').textContent = `Players can join from the website. ${whoIsHere(status)}`;
   } else if (status.hosting) {
     $('state-title').textContent = 'Hosting is on';
     $('state-note').textContent = 'Opening the tunnel so players can reach this computer...';
@@ -27,9 +29,19 @@ function draw(status) {
       : 'Connect to your account below, then start hosting.';
   }
   const toggle = $('toggle');
-  toggle.textContent = status.hosting ? 'Stop hosting' : 'Start hosting';
+  // The button says why it can't be pressed, rather than only greying out.
+  toggle.textContent = status.starting
+    ? 'Starting...'
+    : status.hosting
+      ? 'Stop hosting'
+      : status.website
+        ? 'Start hosting'
+        : 'Connect your account first';
   toggle.classList.toggle('is-on', status.hosting);
   toggle.disabled = working || (!status.hosting && !status.website);
+  // Nobody left to lose the table: a question would only be in the way.
+  if (!status.losing && $('stop-ask').open) $('stop-ask').close();
+  $('stop-ask-who').textContent = status.losing ?? '';
 
   $('problem').hidden = !status.problem;
   $('problem').textContent = status.problem ?? '';
@@ -55,9 +67,13 @@ function draw(status) {
   drawWifi(status);
 
   $('waiting-card').hidden = status.requests.length === 0;
+  $('waiting-title').textContent =
+    status.requests.length > 1 ? `Waiting to join (${status.requests.length})` : 'Waiting to join';
   // Phones coming back on the wifi (after the laptop's address changed, say): one click.
   const returning = status.requests.filter((request) => request.wifi);
   $('all-back').hidden = returning.length < 2;
+  $('all-back').textContent = `Let all ${returning.length} back in`;
+  $('all-back').title = `${returning.map((r) => r.name).join(', ')}: phones that joined before, back on the wifi. New people stay below, one by one.`;
   $('waiting').replaceChildren(
     ...status.requests.map((request) => {
       const row = document.createElement('li');
@@ -137,7 +153,8 @@ function firewallLines(firewall) {
     p.textContent = text;
     box.append(p);
   };
-  const command = (text) => {
+  // A command to copy, put in `into` (the box itself, or a fold in it).
+  const command = (text, into = box) => {
     const code = document.createElement('code');
     code.textContent = text;
     const copy = document.createElement('button');
@@ -145,16 +162,25 @@ function firewallLines(firewall) {
     copy.className = 'link';
     copy.textContent = 'Copy';
     copy.addEventListener('click', () => navigator.clipboard?.writeText(text));
-    box.append(code, copy);
+    into.append(code, copy);
   };
   if (firewall?.kind === 'linux') {
-    line(
-      'This computer has a firewall that may stop phones from joining. Open a terminal, paste ' +
-        'this and press Enter, once:',
-    );
-    command(firewall.commands[0]);
-    line('No terminal at hand? This one asks for your password in a window:');
-    command(firewall.commands[1]);
+    line('This computer has a firewall that may stop phones from joining. Let them through, once:');
+    // One button first: the app's own command, asking for the password in a window.
+    const fix = document.createElement('button');
+    fix.type = 'button';
+    fix.className = 'button button--main';
+    fix.textContent = 'Fix it';
+    fix.title = 'Asks for your password in a window, then lets phones on this wifi in';
+    fix.addEventListener('click', () => run('fix_firewall'));
+    const byHand = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Do it by hand';
+    const how = document.createElement('p');
+    how.textContent = 'Open a terminal, paste this and press Enter:';
+    byHand.append(summary, how);
+    command(firewall.commands[0], byHand);
+    box.append(fix, byHand);
   } else if (firewall?.kind === 'windows') {
     line(
       firewall.public
@@ -166,6 +192,20 @@ function firewallLines(firewall) {
     line('macOS may ask to allow incoming connections. Choose Allow.');
   }
   return box;
+}
+
+// Who has a table open now. The window knows the names of those who came through the wifi
+// table; anyone else is a browser, counted (a player, a TV, or the DM's own tab).
+function whoIsHere(status) {
+  const known = [...(status.wifi?.onWifi ?? []), ...(status.wifi?.onInternet ?? [])];
+  const others = Math.max(0, status.screens - known.length);
+  const browsers = (n) => `${n} ${n === 1 ? 'browser' : 'browsers'}`;
+  if (known.length) {
+    const more = others ? ` and ${others} more ${others === 1 ? 'browser' : 'browsers'}` : '';
+    return `At the table: ${known.join(', ')}${more}.`;
+  }
+  if (!status.screens) return 'Nobody has a table open yet.';
+  return `A table is open in ${browsers(status.screens)} (players, a TV or your own).`;
 }
 
 function options(select, items, chosen) {
@@ -221,8 +261,12 @@ function drawWifi(status) {
   $('wifi-who').textContent =
     `On the wifi: ${names(wifi.onWifi)}. Over the internet: ${names(wifi.onInternet)}.`;
   $('wifi-nobody').hidden = !wifi.nobodyYet;
-  if (wifi.nobodyYet) {
-    $('wifi-nobody').querySelector('.firewall-lines').replaceChildren(firewallLines(wifi.firewall));
+  // Drawn again only when the firewall changes, so an open "Do it by hand" stays open.
+  const lines = $('wifi-nobody').querySelector('.firewall-lines');
+  const firewall = JSON.stringify(wifi.firewall ?? null);
+  if (wifi.nobodyYet && lines.dataset.firewall !== firewall) {
+    lines.dataset.firewall = firewall;
+    lines.replaceChildren(firewallLines(wifi.firewall));
   }
 }
 
@@ -260,9 +304,10 @@ async function run(command, args) {
   await refresh();
 }
 
-function notice(text) {
+function notice(text, bad = false) {
   $('notice').hidden = !text;
   $('notice').textContent = text ?? '';
+  $('notice').classList.toggle('is-bad', bad);
 }
 
 async function backUp(table) {
@@ -270,7 +315,7 @@ async function backUp(table) {
     const where = await invoke('backup_table', { id: table.id, name: table.name });
     if (where) notice(`${table.name} is saved in ${where}`);
   } catch (error) {
-    notice(`Couldn't back up ${table.name}: ${error}`);
+    notice(`Couldn't back up ${table.name}: ${error}`, true);
   }
 }
 
@@ -280,18 +325,41 @@ $('restore').addEventListener('click', async () => {
     if (name) notice(`${name} is back on this computer.`);
     await refresh();
   } catch (error) {
-    notice(`Couldn't restore it: ${error}`);
+    notice(`Couldn't restore it: ${error}`, true);
   }
 });
 $('offer-yes').addEventListener('click', () => run('answer_link', { accept: true }));
 $('offer-no').addEventListener('click', () => run('answer_link', { accept: false }));
-$('toggle').addEventListener('click', () => run(latest?.hosting ? 'stop_hosting' : 'start_hosting'));
+$('toggle').addEventListener('click', () => {
+  if (!latest?.hosting) run('start_hosting');
+  else if (latest.losing) $('stop-ask').showModal();
+  else run('stop_hosting');
+});
+$('stop-ask-keep').addEventListener('click', () => $('stop-ask').close());
+$('stop-ask-go').addEventListener('click', () => {
+  $('stop-ask').close();
+  run('stop_hosting');
+});
 $('pair-form').addEventListener('submit', (event) => {
   event.preventDefault();
   localStorage.setItem('website', $('pair-website').value);
   run('pair', { websiteUrl: $('pair-website').value, name: $('pair-name').value });
 });
-$('unpair').addEventListener('click', () => run('unpair'));
+$('unpair').addEventListener('click', () => {
+  let site = 'the website';
+  try {
+    site = new URL(latest?.website ?? '').host;
+  } catch {
+    // Not a whole address: keep the plain words.
+  }
+  $('unpair-ask-site').textContent = site;
+  $('unpair-ask').showModal();
+});
+$('unpair-ask-keep').addEventListener('click', () => $('unpair-ask').close());
+$('unpair-ask-go').addEventListener('click', () => {
+  $('unpair-ask').close();
+  run('unpair');
+});
 $('start-on-open').addEventListener('change', (event) =>
   run('set_start_on_open', { on: event.target.checked }),
 );
