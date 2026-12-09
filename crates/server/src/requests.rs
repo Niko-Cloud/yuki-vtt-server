@@ -200,6 +200,22 @@ pub async fn set_asking(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A waiting player leaves the door: their request goes. The table it was for, if any.
+pub fn withdraw(db: &Connection, token: &str) -> Result<Option<String>> {
+    let hash = ids::hash(token);
+    let table: Option<String> = db
+        .query_row(
+            "SELECT table_id FROM join_requests WHERE token_hash = ?1",
+            [&hash],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if table.is_some() {
+        db.execute("DELETE FROM join_requests WHERE token_hash = ?1", [&hash])?;
+    }
+    Ok(table)
+}
+
 /// `GET /api/seat/status`: whether a player is in yet. Turned away (or removed), the token
 /// is unknown.
 pub async fn status(
