@@ -2,7 +2,7 @@
 //! say). It listens on this computer only; the tunnel is what lets players in.
 
 use std::path::PathBuf;
-use yuki_vtt_server::{backup, cloudflared, host, tunnel, website};
+use yuki_vtt_server::{backup, cloudflared, host, secrets, tunnel, website};
 
 const HELP: &str = "yuki-vtt-server: hosts Yuki Char Maker tables on this computer
 
@@ -156,7 +156,7 @@ async fn pair(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let site = options
         .website
         .ok_or("pair needs --website, like --website https://yuki.example")?;
-    std::fs::create_dir_all(&options.data)?;
+    secrets::private_folder(&options.data)?;
     let key = host::owner_key(&options.data)?;
     let name = options
         .name

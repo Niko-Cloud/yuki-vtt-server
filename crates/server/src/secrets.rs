@@ -35,6 +35,18 @@ pub fn write(path: &Path, value: &str) -> std::io::Result<()> {
     std::fs::rename(&part, path)
 }
 
+/// Makes the data folder, and keeps it this user's only: the tables, their backups and the
+/// pictures are in it, and other people on the computer have no business reading them.
+pub fn private_folder(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,6 +64,22 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn keeps_the_data_folder_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        private_folder(&data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A folder made before this is locked too.
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+            private_folder(&data).unwrap();
+            let mode = std::fs::metadata(&data).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
         }
     }
 }
