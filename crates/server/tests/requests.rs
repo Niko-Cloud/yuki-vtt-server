@@ -98,6 +98,27 @@ async fn keeps_newcomers_waiting_until_the_dm_lets_them_in() {
 }
 
 #[tokio::test]
+async fn lets_a_waiting_player_change_their_mind() {
+    let app = host();
+    let t = asking(&app).await;
+    let (_, token) = ask(&app, &t.invite, "Wren", "user-2").await;
+    let (status, _) = call(&app, As::Seat(&token), "DELETE", "/seat", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Gone from the DM's list, and the token waits for nothing now.
+    let (_, party) = call(
+        &app,
+        As::Dm,
+        "GET",
+        &format!("/tables/{}/party", t.id),
+        None,
+    )
+    .await;
+    assert_eq!(party["requests"], json!([]));
+    let (status, _) = call(&app, As::Seat(&token), "GET", "/seat/status", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn turns_people_away_and_only_the_dm_decides() {
     let app = host();
     let t = asking(&app).await;

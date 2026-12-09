@@ -315,9 +315,15 @@ pub async fn leave(
 ) -> Result<StatusCode> {
     let table_id = {
         let db = state.db();
-        let (seat, table, _, _) = by_token(&db, &token)?;
-        db.execute("DELETE FROM seats WHERE id = ?1", [&seat])?;
-        table
+        // Still waiting at the door: the player changed their mind, and the DM's list
+        // forgets them.
+        if let Some(table) = crate::requests::withdraw(&db, &token)? {
+            table
+        } else {
+            let (seat, table, _, _) = by_token(&db, &token)?;
+            db.execute("DELETE FROM seats WHERE id = ?1", [&seat])?;
+            table
+        }
     };
     state.events.changed(&table_id);
     Ok(StatusCode::NO_CONTENT)
