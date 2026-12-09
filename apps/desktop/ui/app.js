@@ -27,9 +27,19 @@ function draw(status) {
       : 'Connect to your account below, then start hosting.';
   }
   const toggle = $('toggle');
-  toggle.textContent = status.hosting ? 'Stop hosting' : 'Start hosting';
+  // The button says why it can't be pressed, rather than only greying out.
+  toggle.textContent = status.starting
+    ? 'Starting...'
+    : status.hosting
+      ? 'Stop hosting'
+      : status.website
+        ? 'Start hosting'
+        : 'Connect your account first';
   toggle.classList.toggle('is-on', status.hosting);
   toggle.disabled = working || (!status.hosting && !status.website);
+  // Nobody left to lose the table: a question would only be in the way.
+  if (!status.losing && $('stop-ask').open) $('stop-ask').close();
+  $('stop-ask-who').textContent = status.losing ?? '';
 
   $('problem').hidden = !status.problem;
   $('problem').textContent = status.problem ?? '';
@@ -55,6 +65,8 @@ function draw(status) {
   drawWifi(status);
 
   $('waiting-card').hidden = status.requests.length === 0;
+  $('waiting-title').textContent =
+    status.requests.length > 1 ? `Waiting to join (${status.requests.length})` : 'Waiting to join';
   // Phones coming back on the wifi (after the laptop's address changed, say): one click.
   const returning = status.requests.filter((request) => request.wifi);
   $('all-back').hidden = returning.length < 2;
@@ -285,13 +297,36 @@ $('restore').addEventListener('click', async () => {
 });
 $('offer-yes').addEventListener('click', () => run('answer_link', { accept: true }));
 $('offer-no').addEventListener('click', () => run('answer_link', { accept: false }));
-$('toggle').addEventListener('click', () => run(latest?.hosting ? 'stop_hosting' : 'start_hosting'));
+$('toggle').addEventListener('click', () => {
+  if (!latest?.hosting) run('start_hosting');
+  else if (latest.losing) $('stop-ask').showModal();
+  else run('stop_hosting');
+});
+$('stop-ask-keep').addEventListener('click', () => $('stop-ask').close());
+$('stop-ask-go').addEventListener('click', () => {
+  $('stop-ask').close();
+  run('stop_hosting');
+});
 $('pair-form').addEventListener('submit', (event) => {
   event.preventDefault();
   localStorage.setItem('website', $('pair-website').value);
   run('pair', { websiteUrl: $('pair-website').value, name: $('pair-name').value });
 });
-$('unpair').addEventListener('click', () => run('unpair'));
+$('unpair').addEventListener('click', () => {
+  let site = 'the website';
+  try {
+    site = new URL(latest?.website ?? '').host;
+  } catch {
+    // Not a whole address: keep the plain words.
+  }
+  $('unpair-ask-site').textContent = site;
+  $('unpair-ask').showModal();
+});
+$('unpair-ask-keep').addEventListener('click', () => $('unpair-ask').close());
+$('unpair-ask-go').addEventListener('click', () => {
+  $('unpair-ask').close();
+  run('unpair');
+});
 $('start-on-open').addEventListener('change', (event) =>
   run('set_start_on_open', { on: event.target.checked }),
 );

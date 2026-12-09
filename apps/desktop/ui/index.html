@@ -30,6 +30,17 @@
         <p id="problem" class="problem" hidden></p>
       </section>
 
+      <!-- Right under the status: someone knocking is the one thing that can't wait. -->
+      <section id="waiting-card" class="card card--main" hidden aria-live="polite">
+        <div class="row row--between">
+          <h2 id="waiting-title">Waiting to join</h2>
+          <button id="all-back" type="button" class="button button--main" hidden>
+            Let them all back in
+          </button>
+        </div>
+        <ul id="waiting" class="tables"></ul>
+      </section>
+
       <section id="wifi-card" class="card card--main" hidden>
         <div class="row row--between">
           <h2>Play on this wifi</h2>
@@ -116,15 +127,18 @@
         </div>
       </dialog>
 
-      <section id="waiting-card" class="card card--main" hidden aria-live="polite">
-        <div class="row row--between">
-          <h2>Waiting to join</h2>
-          <button id="all-back" type="button" class="button button--main" hidden>
-            Let them all back in
-          </button>
+      <dialog id="stop-ask" class="dialog" aria-labelledby="stop-ask-title">
+        <h2 id="stop-ask-title">Stop hosting while people are playing?</h2>
+        <p><strong id="stop-ask-who"></strong></p>
+        <p class="muted">
+          Their screens stay where they are and come back when you host again. The tables stay
+          on this computer.
+        </p>
+        <div class="row">
+          <button id="stop-ask-keep" type="button" class="button button--main">Keep hosting</button>
+          <button id="stop-ask-go" type="button" class="button button--main is-on">Stop hosting</button>
         </div>
-        <ul id="waiting" class="tables"></ul>
-      </section>
+      </dialog>
 
       <section id="offer" class="card card--main" hidden>
         <h2>Connect this computer?</h2>
@@ -172,6 +186,19 @@
           <p class="muted">Waiting for you to type it. The code works for 10 minutes.</p>
         </div>
       </section>
+
+      <dialog id="unpair-ask" class="dialog" aria-labelledby="unpair-ask-title">
+        <h2 id="unpair-ask-title">Disconnect from <span id="unpair-ask-site"></span>?</h2>
+        <p>
+          Hosting stops, and players can't reach your tables through the website. To host again,
+          connect this computer from the website's <strong>Settings &gt; My hosts</strong>.
+        </p>
+        <p class="muted">Your tables and pictures stay on this computer.</p>
+        <div class="row">
+          <button id="unpair-ask-keep" type="button" class="button button--main">Stay connected</button>
+          <button id="unpair-ask-go" type="button" class="button button--main is-on">Disconnect</button>
+        </div>
+      </dialog>
 
       <section class="card">
         <h2>Tables on this computer</h2>

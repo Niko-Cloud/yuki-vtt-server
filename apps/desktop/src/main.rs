@@ -68,6 +68,8 @@ struct Status {
     link_offer: Option<String>,
     /// Screens with a table open right now.
     screens: usize,
+    /// Who stopping the host would cut off, in a line; none when nobody is on.
+    losing: Option<String>,
     connection: Option<yuki_vtt_server::connection::Connection>,
     /// Players waiting for the DM to let them in, at every table.
     requests: Vec<serde_json::Value>,
@@ -193,6 +195,39 @@ fn wifi_status(
     wifi
 }
 
+// Who would lose the table if the host stopped now: the people it knows by name, and the
+// other screens counted.
+fn losing(running: &Running) -> Option<String> {
+    let mut names: Vec<String> = running
+        .state
+        .lan
+        .everyone()
+        .into_iter()
+        .map(|here| here.name)
+        .collect();
+    names.dedup();
+    losing_line(&names, running.state.events.listeners())
+}
+
+fn losing_line(names: &[String], screens: usize) -> Option<String> {
+    let others = screens.saturating_sub(names.len());
+    let mut who: Vec<String> = names.to_vec();
+    match others {
+        0 => {}
+        1 if who.is_empty() => who.push("1 screen".into()),
+        1 => who.push("1 other screen".into()),
+        n if who.is_empty() => who.push(format!("{n} screens")),
+        n => who.push(format!("{n} other screens")),
+    }
+    let (last, rest) = who.split_last()?;
+    let all = if rest.is_empty() {
+        last.clone()
+    } else {
+        format!("{} and {last}", rest.join(", "))
+    };
+    Some(format!("{all} will lose the table."))
+}
+
 fn paired_website(shared: &Shared) -> Option<String> {
     website::load(&shared.data)
         .ok()
@@ -238,6 +273,7 @@ async fn status(shared: State<'_, Shared>) -> Result<Status, String> {
             .as_ref()
             .map(|r| r.state.events.listeners())
             .unwrap_or(0),
+        losing: running.as_ref().and_then(losing),
         requests: running.as_ref().map(waiting).unwrap_or_default(),
         tables,
         data_folder: shared.data.display().to_string(),
@@ -853,6 +889,9 @@ fn refresh_tray(app: &AppHandle, hosting: bool, address: Option<&str>, waiting: 
         (true, _, None) => "Hosting: on, opening the tunnel...".to_string(),
         _ => "Hosting: off".to_string(),
     };
+    if let Some(icon) = app.tray_by_id("main") {
+        let _ = icon.set_tooltip(Some(format!("Yuki VTT Server: {status}")));
+    }
     let _ = lines.status.set_text(status);
     let _ = lines.toggle.set_text(if hosting {
         "Stop hosting"
@@ -900,14 +939,23 @@ fn build_tray(app: &AppHandle) -> tauri::Result<TrayLines> {
                 tauri::async_runtime::spawn(async move {
                     let on = app.state::<Shared>().running.lock().await.is_some();
                     if on {
-                        stop(&app).await;
+                        if stop_asked(&app, "Stop hosting").await {
+                            stop(&app).await;
+                        }
                     } else if start(&app).await.is_err() {
                         // The window says what went wrong.
                         show_window(&app);
                     }
                 });
             }
-            "quit" => quit_app(app),
+            "quit" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if stop_asked(&app, "Quit").await {
+                        quit_app(&app);
+                    }
+                });
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -925,6 +973,30 @@ fn build_tray(app: &AppHandle) -> tauri::Result<TrayLines> {
     }
     tray.build(app)?;
     Ok(TrayLines { status, toggle })
+}
+
+// Stopping from the tray while people are on asks first, as the window does: one stray
+// click would end the night for everyone.
+async fn stop_asked(app: &AppHandle, action: &str) -> bool {
+    let line = {
+        let shared = app.state::<Shared>();
+        let running = shared.running.lock().await;
+        running.as_ref().and_then(losing)
+    };
+    let Some(line) = line else { return true };
+    let ask = app
+        .dialog()
+        .message(format!(
+            "{line} Their screens stay where they are and come back when you host again."
+        ))
+        .title(format!("{action} while people are playing?"))
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            action.into(),
+            "Keep hosting".into(),
+        ));
+    tauri::async_runtime::spawn_blocking(move || ask.blocking_show())
+        .await
+        .unwrap_or(false)
 }
 
 // Quitting switches the host off first, so the tunnel never outlives the app.
@@ -1064,6 +1136,16 @@ fn main() {
                         )
                     };
                     refresh_tray(&handle, hosting, address.as_deref(), requests.len());
+                    // The count in the window's title too, seen in the taskbar.
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let title = match requests.len() {
+                            0 => "Yuki VTT Server".to_string(),
+                            n => format!("({n}) Yuki VTT Server"),
+                        };
+                        if window.title().ok().as_deref() != Some(title.as_str()) {
+                            let _ = window.set_title(&title);
+                        }
+                    }
                     for request in &requests {
                         let id = request["id"].as_str().unwrap_or_default().to_string();
                         if told.insert(id) {
@@ -1105,4 +1187,39 @@ fn main() {
             quit_app(app);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::losing_line;
+
+    #[test]
+    fn says_who_would_lose_the_table() {
+        let names = |all: &[&str]| all.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(losing_line(&[], 0), None);
+        assert_eq!(
+            losing_line(&[], 1).unwrap(),
+            "1 screen will lose the table."
+        );
+        assert_eq!(
+            losing_line(&[], 3).unwrap(),
+            "3 screens will lose the table."
+        );
+        assert_eq!(
+            losing_line(&names(&["Mira", "Jo"]), 3).unwrap(),
+            "Mira, Jo and 1 other screen will lose the table."
+        );
+        assert_eq!(
+            losing_line(&names(&["Mira", "Jo"]), 2).unwrap(),
+            "Mira and Jo will lose the table."
+        );
+        assert_eq!(
+            losing_line(&names(&["Mira"]), 0).unwrap(),
+            "Mira will lose the table."
+        );
+        assert_eq!(
+            losing_line(&names(&["Mira"]), 4).unwrap(),
+            "Mira and 3 other screens will lose the table."
+        );
+    }
 }
