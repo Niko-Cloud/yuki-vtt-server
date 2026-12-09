@@ -131,27 +131,31 @@ h2 {
   text-transform: uppercase;
 }
 
+/* The status light is a snowflake: grey and still when off, turning while it starts,
+   bright when hosting. */
 .dot {
   flex: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--ink-soft);
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: var(--ink-soft);
+  stroke-width: 1.8;
+  stroke-linecap: round;
 }
 
 .dot.is-on {
-  background: var(--ok);
-  box-shadow: 0 0 10px var(--ok);
+  stroke: var(--ok);
+  filter: drop-shadow(0 0 4px var(--ok));
 }
 
 .dot.is-busy {
-  background: var(--accent);
-  animation: pulse 1s ease-in-out infinite alternate;
+  stroke: var(--accent);
+  animation: turn 3s linear infinite;
 }
 
-@keyframes pulse {
+@keyframes turn {
   to {
-    opacity: 0.35;
+    transform: rotate(60deg);
   }
 }
 

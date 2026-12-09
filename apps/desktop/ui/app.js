@@ -9,7 +9,10 @@ let busy = false;
 function draw(status) {
   latest = status;
   const working = status.starting || busy;
-  $('dot').className = working ? 'dot is-busy' : status.hosting ? 'dot is-on' : 'dot';
+  $('dot').setAttribute(
+    'class',
+    working ? 'dot is-busy' : status.hosting ? 'dot is-on' : 'dot',
+  );
   if (status.starting) {
     $('state-title').textContent = 'Starting...';
     $('state-note').textContent = 'The first start gets the tunnel program, which takes a moment.';
