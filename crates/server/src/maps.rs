@@ -1629,9 +1629,8 @@ pub async fn change_token(
         let restyling = body.name.is_some()
             || body.color.is_some()
             || picture.is_some()
-            || body.name_hidden.is_some()
-            || body.marks.is_some()
-            || counter.is_some();
+            || body.name_hidden.is_some();
+        let marking = body.marks.is_some() || counter.is_some();
         let resizing = body.size.is_some() || body.rotation.is_some() || body.flip.is_some();
         // Its own player's, or one the DM lets a player move.
         let mine = token
@@ -1654,7 +1653,19 @@ pub async fn change_token(
         // Changing a token goes for the player's own unless they may change any.
         let theirs = mine || access.may("token-any");
         if restyling {
-            allow(access.may("token-edit") && theirs, "change that token")?;
+            allow(access.may("token-look") && theirs, "change that token")?;
+        }
+        if marking {
+            allow(access.may("token-marks") && theirs, "mark that token")?;
+        }
+        if light.is_some() {
+            allow(access.may("token-light") && theirs, "light that token")?;
+        }
+        if vision.is_some() {
+            allow(
+                access.may("token-sight") && theirs,
+                "change that token's sight",
+            )?;
         }
         if resizing {
             allow(access.may("token-resize") && theirs, "resize that token")?;
@@ -1665,8 +1676,8 @@ pub async fn change_token(
         if description.is_some() {
             allow(access.runs(), "describe tokens")?;
         }
-        if vision.is_some() || light.is_some() || body.shared_with.is_some() {
-            allow(access.runs(), "change a token's sight")?;
+        if body.shared_with.is_some() {
+            allow(access.runs(), "share what a token sees")?;
         }
         if body.moved_by.is_some() {
             allow(access.runs(), "choose who moves a token")?;
