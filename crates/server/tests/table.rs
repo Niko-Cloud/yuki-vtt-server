@@ -1479,3 +1479,20 @@ async fn everyone_adds_finds_and_entries_and_takes_away_their_own() {
     assert_eq!(view["loot"].as_array().unwrap().len(), 1);
     assert_eq!(view["journal"], json!([]));
 }
+
+#[tokio::test]
+async fn every_answer_says_nosniff() {
+    let app = host();
+    for path in ["/api/health", "/api/tables", "/api/no-such-thing"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()["x-content-type-options"],
+            "nosniff",
+            "{path}"
+        );
+    }
+}

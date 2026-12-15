@@ -211,6 +211,10 @@ mod pack {
         assert!(policy.contains("script-src 'self'"), "{policy}");
         assert!(policy.contains(&format!("ws://{WIFI}")), "{policy}");
         assert!(policy.contains("https://yuki.example"), "{policy}");
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+        assert_eq!(headers["cross-origin-opener-policy"], "same-origin");
+        assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+        assert!(headers.contains_key("permissions-policy"));
         assert!(
             String::from_utf8(body)
                 .unwrap()
