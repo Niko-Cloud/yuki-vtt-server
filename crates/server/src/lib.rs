@@ -53,6 +53,16 @@ const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 // Answers go out over the DM's home upload, so the table's JSON is squeezed first. Pictures,
 // clips, tracks and backups are compressed already and go as they are.
+// Every answer says its type is the one it means: a browser never reads a JSON answer as a page
+// or a script. Pictures and the wifi's pages set it themselves already.
+async fn nosniff(mut response: axum::response::Response) -> axum::response::Response {
+    response
+        .headers_mut()
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    response
+}
+
 fn compression() -> CompressionLayer<impl Predicate> {
     let predicate = DefaultPredicate::new()
         .and(NotForContentType::const_new("video/"))
@@ -94,6 +104,7 @@ pub fn app(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(cors)
         .layer(compression())
+        .layer(axum::middleware::map_response(nosniff))
         .layer(axum::middleware::from_fn(lan::tunnel_door))
         .with_state(state)
 }
@@ -110,6 +121,7 @@ pub fn wifi_app(state: AppState) -> Router {
         ))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(compression())
+        .layer(axum::middleware::map_response(nosniff))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             lan::wifi_door,

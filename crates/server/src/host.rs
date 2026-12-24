@@ -67,7 +67,7 @@ pub async fn start(mut options: Options) -> Result<Running, String> {
         let what = what.to_string();
         move |error: std::io::Error| format!("{what}: {error}")
     };
-    std::fs::create_dir_all(&options.data).map_err(problem("Couldn't make the data folder"))?;
+    secrets::private_folder(&options.data).map_err(problem("Couldn't make the data folder"))?;
     let key = owner_key(&options.data).map_err(problem("Couldn't keep the DM's key"))?;
     let paired = website::load(&options.data).map_err(problem("Couldn't read the pairing"))?;
     let website_secret = secrets::read(&options.data.join("website-secret"))
