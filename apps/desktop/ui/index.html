@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Yuki VTT Server</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <header class="head">
+        <img src="icon.png" alt="" width="40" height="40" />
+        <div>
+          <h1>Yuki VTT Server</h1>
+          <p class="muted">Hosts your tables on this computer</p>
+        </div>
+      </header>
+
+      <section class="card card--main" aria-live="polite">
+        <div class="state">
+          <svg id="dot" class="dot" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2v20M3.3 7l17.4 10M3.3 17L20.7 7M12 5.5 9.5 3M12 5.5 14.5 3M12 18.5l-2.5 2.5M12 18.5l2.5 2.5M5.7 8.4l-3.4.9M5.7 8.4 4.8 5M18.3 15.6l3.4-.9M18.3 15.6l.9 3.4M5.7 15.6l-3.4-.9M5.7 15.6 4.8 19M18.3 8.4l3.4.9M18.3 8.4l.9-3.4" />
+          </svg>
+          <div>
+            <strong id="state-title">Checking...</strong>
+            <p id="state-note" class="muted"></p>
+          </div>
+        </div>
+        <button id="toggle" type="button" class="button button--main" disabled>Start hosting</button>
+        <p id="connection" class="muted" hidden></p>
+        <p id="slow" class="notice" role="status" hidden></p>
+        <p id="problem" class="problem" hidden></p>
+      </section>
+
+      <!-- Right under the status: someone knocking is the one thing that can't wait. -->
+      <section id="waiting-card" class="card card--main" hidden aria-live="polite">
+        <div class="row row--between">
+          <h2 id="waiting-title">Waiting to join</h2>
+          <button id="all-back" type="button" class="button" hidden>Let all back in</button>
+        </div>
+        <ul id="waiting" class="tables"></ul>
+      </section>
+
+      <section id="wifi-card" class="card card--main" hidden>
+        <div class="row row--between">
+          <h2>Play on this wifi</h2>
+          <button id="wifi-toggle" type="button" class="button">Turn on</button>
+        </div>
+        <p id="wifi-about" class="muted">
+          Players at your table join with their phones, and a TV can show the map, all through
+          your wifi. Faster, and it keeps going if the internet drops.
+        </p>
+        <label id="wifi-network-row" class="field" hidden>
+          <span>Which network are your players on?</span>
+          <select id="wifi-network"></select>
+        </label>
+        <label id="wifi-table-row" class="field">
+          <span>Table</span>
+          <select id="wifi-table"></select>
+        </label>
+        <p id="wifi-public" class="notice" hidden>
+          Windows thinks this is a public wifi, so phones can't join. If this is your home wifi,
+          press Fix it and choose Private. Don't do this on a cafe or hotel wifi.
+          <button id="wifi-fix" type="button" class="link">Fix it</button>
+        </p>
+        <div id="wifi-open" hidden>
+          <div class="codes">
+            <figure class="qr-box">
+              <div id="room-code" class="qr"></div>
+              <figcaption><strong>At the table?</strong> Scan this</figcaption>
+            </figure>
+            <div class="codes__side">
+              <p><strong>Not here?</strong> Send them the table's invite link from its page on the website.</p>
+              <button id="table-page" type="button" class="link">Open the table's page</button>
+              <p class="tv">TV: open <strong id="tv-address"></strong> in its browser</p>
+              <details>
+                <summary>Or scan the TV code</summary>
+                <div id="tv-code" class="qr qr--small"></div>
+              </details>
+              <button id="open-table" type="button" class="button button--main">Open the table</button>
+            </div>
+          </div>
+          <p id="wifi-who" class="muted"></p>
+          <div id="wifi-nobody" class="notice" hidden>
+            <p>
+              No phone has reached the table yet. Check that phones are on the same wifi as this
+              laptop, and the firewall.
+            </p>
+            <div class="firewall-lines"></div>
+          </div>
+          <p class="muted">
+            Closing the lid may put the laptop to sleep and stop the table. For the best speed,
+            put the laptop on 5 GHz wifi or on a cable to the router.
+          </p>
+          <button id="wifi-signout" type="button" class="link">Sign everyone out of the wifi</button>
+        </div>
+      </section>
+
+      <dialog id="wifi-notice" class="dialog">
+        <h2>Play on this wifi</h2>
+        <p>
+          Players at your table can join with their phones, and a TV can show the map, all through
+          your wifi. Faster, and it keeps going if the internet drops.
+        </p>
+        <p class="notice">
+          <strong>Only use this at home, or on a wifi you trust.</strong> Not on cafe, hotel,
+          school or airport wifi: other people on that wifi could see your game. (It often won't
+          work there anyway.)
+        </p>
+        <div class="firewall-lines"></div>
+        <details>
+          <summary>More details</summary>
+          <p class="muted">
+            On the wifi the table isn't encrypted (plain http), because a laptop at home can't get
+            a certificate for its own address. Anyone on the same network could watch it. The
+            keys phones get on the wifi only work on the wifi, the table's own settings stay on
+            this laptop, and you let in every new phone or TV.
+          </p>
+        </details>
+        <label class="check">
+          <input id="wifi-home" type="checkbox" />
+          <span>I'm at home, don't ask again on this wifi</span>
+        </label>
+        <div class="row">
+          <button id="wifi-cancel" type="button" class="button">Cancel</button>
+          <button id="wifi-go" type="button" class="button button--main">Turn on</button>
+        </div>
+      </dialog>
+
+      <dialog id="stop-ask" class="dialog" aria-labelledby="stop-ask-title">
+        <h2 id="stop-ask-title">Stop hosting while people are playing?</h2>
+        <p><strong id="stop-ask-who"></strong></p>
+        <p class="muted">
+          Their screens stay where they are and come back when you host again. The tables stay
+          on this computer.
+        </p>
+        <div class="row">
+          <button id="stop-ask-keep" type="button" class="button button--main">Keep hosting</button>
+          <button id="stop-ask-go" type="button" class="button button--main is-on">Stop hosting</button>
+        </div>
+      </dialog>
+
+      <section id="offer" class="card card--main" hidden>
+        <h2>Connect this computer?</h2>
+        <p><strong id="offer-website"></strong> asks to connect this computer to your account.</p>
+        <p class="muted">
+          Say yes only if you just clicked "Connect this computer" there. Your tables will be
+          reachable through that website.
+        </p>
+        <div class="row">
+          <button id="offer-yes" type="button" class="button button--main">Connect</button>
+          <button id="offer-no" type="button" class="button">Not now</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Your account</h2>
+        <div id="paired" hidden>
+          <p>Connected to <strong id="website"></strong></p>
+          <button id="unpair" type="button" class="link">Disconnect</button>
+        </div>
+        <div id="unpaired" hidden>
+          <p>
+            On the Yuki Char Maker website, open <strong>Settings &gt; My hosts</strong> and click
+            <strong>Connect this computer</strong>. This app opens and asks you to confirm.
+          </p>
+        </div>
+        <details id="by-code" hidden>
+          <summary>Connect with a code instead</summary>
+        <form id="pair-form">
+          <p class="muted">For a website that can't open this app: it gives you a code to type there.</p>
+          <label>
+            <span>Website</span>
+            <input id="pair-website" type="url" placeholder="https://your-yuki-site.example" required />
+          </label>
+          <label>
+            <span>Name for this computer</span>
+            <input id="pair-name" type="text" maxlength="60" placeholder="My laptop" />
+          </label>
+          <button type="submit" class="button">Get a code</button>
+        </form>
+        </details>
+        <div id="pairing" hidden>
+          <p>On the website, open <strong>Settings &gt; My hosts</strong> and type this code:</p>
+          <p id="code" class="code">....-....</p>
+          <p class="muted">Waiting for you to type it. The code works for 10 minutes.</p>
+        </div>
+      </section>
+
+      <dialog id="unpair-ask" class="dialog" aria-labelledby="unpair-ask-title">
+        <h2 id="unpair-ask-title">Disconnect from <span id="unpair-ask-site"></span>?</h2>
+        <p>
+          Hosting stops, and players can't reach your tables through the website. To host again,
+          connect this computer from the website's <strong>Settings &gt; My hosts</strong>.
+        </p>
+        <p class="muted">Your tables and pictures stay on this computer.</p>
+        <div class="row">
+          <button id="unpair-ask-keep" type="button" class="button button--main">Stay connected</button>
+          <button id="unpair-ask-go" type="button" class="button button--main is-on">Disconnect</button>
+        </div>
+      </dialog>
+
+      <section class="card">
+        <h2>Tables on this computer</h2>
+        <ul id="tables" class="tables"></ul>
+        <p id="no-tables" class="muted" hidden>
+          None yet. On the website, make a party and pick this computer under "Runs on".
+        </p>
+        <p id="notice" class="note" role="status" hidden></p>
+        <button id="restore" type="button" class="link">Restore a table from a backup</button>
+        <button id="backups" type="button" class="link">Open the table copies</button>
+        <p class="muted">
+          While hosting, the app keeps a copy of each table every twenty minutes it changes, the
+          last ten of each. Restore one above if a night goes wrong.
+        </p>
+      </section>
+
+      <footer class="foot">
+        <label class="check">
+          <input id="start-on-open" type="checkbox" />
+          <span>Start hosting when this app opens</span>
+        </label>
+        <button id="library" type="button" class="link">Open the picture library</button>
+        <p class="muted">
+          Tokens, props, handouts, music and maps, one folder each. Copy pictures into a folder
+          (one folder per token is tidiest) and they join the library; rename or delete them
+          there and the tables follow.
+        </p>
+        <p id="library-skipped" class="notice" role="status" hidden></p>
+        <button id="folder" type="button" class="link">Open the data folder</button>
+        <p class="muted">
+          Players reach this computer through a Cloudflare tunnel. The connection is encrypted,
+          but Cloudflare's servers open it on the way through and can see the table's traffic.
+        </p>
+        <p id="tray-note" class="muted"></p>
+        <p id="version" class="muted"></p>
+      </footer>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>
