@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 // How far across a still is kept, as the browser keeps it (`apps/web/src/room/measure.ts`).
-fn longest_side(kind: &str) -> u32 {
+pub fn longest_side(kind: &str) -> u32 {
     match kind {
         "token" => 1024,
         "prop" => 2048,
@@ -16,6 +16,9 @@ fn longest_side(kind: &str) -> u32 {
     }
 }
 const QUALITY: f32 = 82.0;
+// A token as the map draws it, a few dozen pixels across: sharp until well zoomed in, at a
+// quarter of the memory (as the browser makes it, `MAP_TOKEN_SIDE` in measure.ts).
+pub const MAP_TOKEN_SIDE: u32 = 512;
 // A map's first look: small enough to arrive at once, sharp enough to play on for a moment.
 const PREVIEW_SIDE: u32 = 512;
 const PREVIEW_QUALITY: f32 = 60.0;
@@ -75,6 +78,17 @@ pub fn has_notes(data: &[u8]) -> bool {
 /// The file to send for a picture, and its type: the DM's file when it is already a clean WebP
 /// small enough, otherwise a cleaned, smaller copy. Anything this can't read goes as it is.
 pub fn served(data_dir: &Path, id: &str, path: &Path, kind: &str, mime: &str) -> (PathBuf, String) {
+    served_at(data_dir, id, path, longest_side(kind), mime)
+}
+
+/// As `served`, no wider than `side`: a token's copy for the map is smaller than its own.
+pub fn served_at(
+    data_dir: &Path,
+    id: &str,
+    path: &Path,
+    side: u32,
+    mime: &str,
+) -> (PathBuf, String) {
     let as_is = (path.to_path_buf(), mime.to_string());
     if !matches!(mime, "image/png" | "image/jpeg" | "image/webp") {
         return as_is;
@@ -82,7 +96,6 @@ pub fn served(data_dir: &Path, id: &str, path: &Path, kind: &str, mime: &str) ->
     let Ok(data) = std::fs::read(path) else {
         return as_is;
     };
-    let side = longest_side(kind);
     let Ok(size) = imagesize::blob_size(&data) else {
         return as_is;
     };
@@ -92,13 +105,16 @@ pub fn served(data_dir: &Path, id: &str, path: &Path, kind: &str, mime: &str) ->
     }
     // Named by the file it came from, so a new picture makes a new copy and the old one goes.
     let stamp = hex::encode(Sha256::digest(&data));
-    let copy = cache(data_dir).join(format!("{id}-{}-{side}.webp", &stamp[..16]));
+    let this_file = format!("{id}-{}-", &stamp[..16]);
+    let copy = cache(data_dir).join(format!("{this_file}{side}.webp"));
     if copy.is_file() {
         return (copy, "image/webp".into());
     }
     match make_copy(&data, side) {
         Some(webp) if webp.len() < data.len() || has_notes(&data) || too_wide => {
-            forget_copies(data_dir, id, |name| !name.ends_with("-preview.webp"));
+            // Copies of what the file was before go; this file's others (its other size, a
+            // map's first look) stay.
+            forget_copies(data_dir, id, |name| !name.starts_with(&this_file));
             let part = copy.with_extension("part");
             let written = std::fs::create_dir_all(cache(data_dir))
                 .and_then(|()| std::fs::write(&part, &webp))
@@ -231,5 +247,25 @@ mod tests {
         assert_eq!(clip, (file.clone(), "video/webm".to_string()));
         forget(data.path(), "pic-1");
         assert!(!sent.exists());
+    }
+
+    #[test]
+    fn keeps_a_tokens_map_copy_beside_its_own() {
+        let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("ogre.png");
+        std::fs::write(&file, png(2000, 2000, false)).unwrap();
+
+        let (whole, _) = served(data.path(), "ogre", &file, "token", "image/png");
+        let (small, mime) = served_at(data.path(), "ogre", &file, MAP_TOKEN_SIDE, "image/png");
+        assert_eq!(mime, "image/webp");
+        let size = imagesize::blob_size(&std::fs::read(&small).unwrap()).unwrap();
+        assert_eq!((size.width, size.height), (512, 512));
+        assert!(whole.exists(), "making the map's copy keeps the other");
+
+        // The DM's file changed: both copies of the old one go with the next copy made.
+        std::fs::write(&file, png(1800, 1800, false)).unwrap();
+        let (again, _) = served_at(data.path(), "ogre", &file, MAP_TOKEN_SIDE, "image/png");
+        assert_ne!(again, small);
+        assert!(!small.exists() && !whole.exists());
     }
 }

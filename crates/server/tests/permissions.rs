@@ -73,9 +73,45 @@ async fn lets_a_player_do_each_thing_by_its_own_permission() {
                 .0
         }
     };
-    // Changing a token's look goes for their own only, and doesn't take in its size.
+    // Changing a token's look goes for their own only, and doesn't take in its size, its
+    // markers, its light or its sight: each is a switch of its own.
     assert_eq!(
-        allow(json!(["move-own", "token-edit"])).await,
+        allow(json!(["move-own", "token-look"])).await,
+        StatusCode::NO_CONTENT
+    );
+    for body in [
+        json!({ "marks": ["red"] }),
+        json!({ "counter": 3 }),
+        json!({ "light": { "bright": 20, "dim": 40 } }),
+        json!({ "vision": { "range": 60, "falloff": 0 } }),
+    ] {
+        assert_eq!(change(mine.clone(), body).await, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        allow(json!([
+            "move-own",
+            "token-marks",
+            "token-light",
+            "token-sight"
+        ]))
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    for body in [
+        json!({ "marks": ["red"] }),
+        json!({ "counter": 3 }),
+        json!({ "light": { "bright": 20, "dim": 40 } }),
+        json!({ "vision": { "range": 60, "falloff": 0 } }),
+    ] {
+        assert_eq!(change(mine.clone(), body).await, StatusCode::NO_CONTENT);
+    }
+    // Who else sees through it stays the DM's to say.
+    assert_eq!(
+        change(mine.clone(), json!({ "sharedWith": [] })).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        allow(json!(["move-own", "token-look"])).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
@@ -133,8 +169,9 @@ async fn lets_a_player_do_each_thing_by_its_own_permission() {
         StatusCode::NO_CONTENT
     );
     // The old broader names are no longer taken, but a seat that has them keeps what they
-    // allowed.
+    // allowed: the old "token-edit" was a token's look and its markers.
     assert_eq!(allow(json!(["tokens"])).await, StatusCode::BAD_REQUEST);
+    assert_eq!(allow(json!(["token-edit"])).await, StatusCode::BAD_REQUEST);
     state
         .db()
         .execute(
@@ -146,7 +183,8 @@ async fn lets_a_player_do_each_thing_by_its_own_permission() {
         view(&app, As::Seat(&tam), &t).await["you"]["permissions"],
         json!([
             "token-add",
-            "token-edit",
+            "token-look",
+            "token-marks",
             "token-resize",
             "token-arrange",
             "token-remove",
@@ -162,6 +200,17 @@ async fn lets_a_player_do_each_thing_by_its_own_permission() {
     assert_eq!(
         change(ogre, json!({ "name": "Ogre" })).await,
         StatusCode::NO_CONTENT
+    );
+    state
+        .db()
+        .execute(
+            "UPDATE seats SET permissions = '[\"move-own\",\"token-edit\"]' WHERE id = ?1",
+            [&seat],
+        )
+        .unwrap();
+    assert_eq!(
+        view(&app, As::Seat(&tam), &t).await["you"]["permissions"],
+        json!(["move-own", "token-look", "token-marks"])
     );
 }
 

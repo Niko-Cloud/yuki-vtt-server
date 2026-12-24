@@ -27,6 +27,8 @@
   --accent: #86d5ed;
   --danger: #ff9090;
   --ok: #9be39b;
+  /* Something to look at, not yet wrong: ember against the ice. Blue stays for links. */
+  --warn: #f2b35c;
   --glow: 0 0 22px rgba(134, 213, 237, 0.09);
   --font-display: 'Cinzel', Georgia, serif;
   --font-body: 'Alegreya', Georgia, serif;
@@ -129,27 +131,31 @@ h2 {
   text-transform: uppercase;
 }
 
+/* The status light is a snowflake: grey and still when off, turning while it starts,
+   bright when hosting. */
 .dot {
   flex: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--ink-soft);
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: var(--ink-soft);
+  stroke-width: 1.8;
+  stroke-linecap: round;
 }
 
 .dot.is-on {
-  background: var(--ok);
-  box-shadow: 0 0 10px var(--ok);
+  stroke: var(--ok);
+  filter: drop-shadow(0 0 4px var(--ok));
 }
 
 .dot.is-busy {
-  background: var(--accent);
-  animation: pulse 1s ease-in-out infinite alternate;
+  stroke: var(--accent);
+  animation: turn 3s linear infinite;
 }
 
-@keyframes pulse {
+@keyframes turn {
   to {
-    opacity: 0.35;
+    transform: rotate(60deg);
   }
 }
 
@@ -337,10 +343,43 @@ input[type='checkbox'] {
   flex: 1;
 }
 
+/* A warning: an amber line round it, a tint and a mark, with the words in plain text. */
 .notice {
+  position: relative;
+  padding: 10px 12px 10px 38px;
+  border: 1px solid rgba(242, 179, 92, 0.5);
+  border-radius: 12px;
+  background: rgba(242, 179, 92, 0.08);
+  color: var(--text);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.notice::before {
+  content: '';
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  width: 16px;
+  height: 16px;
+  background: var(--warn);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 1.5 15 14H1z' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M8 6v4' stroke='black' stroke-width='1.6' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='12' r='1' fill='black'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+
+.notice > :first-child {
+  margin-top: 0;
+}
+
+/* Something done, said quietly: a table saved, one restored. */
+.note {
   color: var(--accent);
   font-size: 14px;
   overflow-wrap: anywhere;
+}
+
+.note.is-bad {
+  color: var(--danger);
 }
 
 details summary {
@@ -440,7 +479,7 @@ details[open] summary {
 }
 
 .dialog {
-  max-width: 520px;
+  max-width: min(520px, calc(100vw - 32px));
   border: 1px solid var(--ink-soft);
   border-radius: var(--radius);
   background: var(--panel);
@@ -459,4 +498,9 @@ details[open] summary {
 
 .firewall-lines p {
   margin: 8px 0 0;
+}
+
+.firewall-lines > .button,
+.firewall-lines > details {
+  margin-top: 10px;
 }

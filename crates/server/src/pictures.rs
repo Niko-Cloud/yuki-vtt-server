@@ -264,13 +264,12 @@ async fn send_served(
     state: &AppState,
     id: String,
     path: PathBuf,
-    kind: &str,
+    side: u32,
     mime: String,
 ) -> Result<Response> {
     let data_dir = state.config.data_dir.clone();
-    let kind = kind.to_string();
     let (path, mime) = tokio::task::spawn_blocking(move || {
-        crate::served::served(&data_dir, &id, &path, &kind, &mime)
+        crate::served::served_at(&data_dir, &id, &path, side, &mime)
     })
     .await
     .map_err(|_| {
@@ -296,6 +295,8 @@ pub struct Seen {
     preview: Option<String>,
     // One tile of a big map ("level-column-row").
     tile: Option<String>,
+    // A token picture as the map draws it, smaller than its own copy.
+    small: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -528,7 +529,12 @@ pub async fn picture(
             return send(small, "image/webp");
         }
     }
-    send_served(&state, asset, path, &kind, mime).await
+    let side = if seen.small.is_some() && kind == "token" {
+        crate::served::MAP_TOKEN_SIDE
+    } else {
+        crate::served::longest_side(&kind)
+    };
+    send_served(&state, asset, path, side, mime).await
 }
 
 /// Takes a deleted picture off every map, handout, track and background, and says which tables

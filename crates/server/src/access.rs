@@ -11,12 +11,16 @@ use serde::Serialize;
 use sha2::Sha256;
 
 /// What the DM lets a player do on the map (the website's SEAT_PERMISSIONS, in its order). A
-/// token's edit, resize, arrange and remove go for the player's own tokens unless "token-any".
-pub const PERMISSIONS: [&str; 16] = [
+/// token's look, markers, light, sight, resize, arrange and remove go for the player's own
+/// tokens unless "token-any".
+pub const PERMISSIONS: [&str; 19] = [
     "move-own",
     "move-any",
     "token-add",
-    "token-edit",
+    "token-look",
+    "token-marks",
+    "token-light",
+    "token-sight",
     "token-resize",
     "token-arrange",
     "token-remove",
@@ -38,7 +42,8 @@ pub fn upgraded(stored: &[String]) -> Vec<String> {
         match p {
             "tokens" => vec![
                 "token-add",
-                "token-edit",
+                "token-look",
+                "token-marks",
                 "token-resize",
                 "token-arrange",
                 "token-remove",
@@ -49,6 +54,9 @@ pub fn upgraded(stored: &[String]) -> Vec<String> {
                 "upload",
             ],
             "draw" => vec!["drawings", "ping"],
+            // One switch for a token's name, colour, portrait, markers and number, until
+            // 2026-12.
+            "token-edit" => vec!["token-look", "token-marks"],
             other => vec![other],
         }
     }
