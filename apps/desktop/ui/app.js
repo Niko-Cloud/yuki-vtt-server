@@ -6,6 +6,21 @@ const $ = (id) => document.getElementById(id);
 let latest = null;
 let busy = false;
 
+// The window redraws every two seconds. Text and lists change only when what they say does:
+// a rebuilt list would take keyboard focus off its buttons (and drop a click that lands mid
+// redraw), and screen readers would read the live parts out again.
+function text(id, value) {
+  const element = $(id);
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function list(element, items, build) {
+  const key = JSON.stringify(items);
+  if (element.dataset.drawn === key) return;
+  element.dataset.drawn = key;
+  element.replaceChildren(...items.map(build));
+}
+
 function draw(status) {
   latest = status;
   const working = status.starting || busy;
@@ -14,37 +29,43 @@ function draw(status) {
     working ? 'dot is-busy' : status.hosting ? 'dot is-on' : 'dot',
   );
   if (status.starting) {
-    $('state-title').textContent = 'Starting...';
-    $('state-note').textContent = 'The first start gets the tunnel program, which takes a moment.';
+    text('state-title', 'Starting...');
+    text('state-note', 'The first start gets the tunnel program, which takes a moment.');
   } else if (status.hosting && status.address) {
-    $('state-title').textContent = 'Hosting is on';
-    $('state-note').textContent = `Players can join from the website. ${whoIsHere(status)}`;
+    text('state-title', 'Hosting is on');
+    text('state-note', `Players can join from the website. ${whoIsHere(status)}`);
   } else if (status.hosting) {
-    $('state-title').textContent = 'Hosting is on';
-    $('state-note').textContent = 'Opening the tunnel so players can reach this computer...';
+    text('state-title', 'Hosting is on');
+    text('state-note', 'Opening the tunnel so players can reach this computer...');
   } else {
-    $('state-title').textContent = 'Hosting is off';
-    $('state-note').textContent = status.website
-      ? 'Your tables are safe here. Players can join once you start hosting.'
-      : 'Connect to your account below, then start hosting.';
+    text('state-title', 'Hosting is off');
+    text(
+      'state-note',
+      status.website
+        ? 'Your tables are safe here. Players can join once you start hosting.'
+        : 'Connect to your account below, then start hosting.',
+    );
   }
   const toggle = $('toggle');
   // The button says why it can't be pressed, rather than only greying out.
-  toggle.textContent = status.starting
-    ? 'Starting...'
-    : status.hosting
-      ? 'Stop hosting'
-      : status.website
-        ? 'Start hosting'
-        : 'Connect your account first';
+  text(
+    'toggle',
+    status.starting
+      ? 'Starting...'
+      : status.hosting
+        ? 'Stop hosting'
+        : status.website
+          ? 'Start hosting'
+          : 'Connect your account first',
+  );
   toggle.classList.toggle('is-on', status.hosting);
   toggle.disabled = working || (!status.hosting && !status.website);
   // Nobody left to lose the table: a question would only be in the way.
   if (!status.losing && $('stop-ask').open) $('stop-ask').close();
-  $('stop-ask-who').textContent = status.losing ?? '';
+  text('stop-ask-who', status.losing ?? '');
 
   $('problem').hidden = !status.problem;
-  $('problem').textContent = status.problem ?? '';
+  text('problem', status.problem ?? '');
 
   // How the connection looked once hosting started.
   const connection = status.hosting ? status.connection : null;
@@ -57,91 +78,97 @@ function draw(status) {
       ].filter(Boolean)
     : [];
   $('connection').hidden = parts.length === 0;
-  $('connection').textContent = parts.length ? `Connection: ${parts.join(' · ')}.` : '';
+  text('connection', parts.length ? `Connection: ${parts.join(' · ')}.` : '');
   $('slow').hidden = !connection?.slow;
-  $('slow').textContent = connection?.slow
-    ? 'Your upload is slow for hosting: with more than a few players, maps and pictures will ' +
-      'come slowly. A wired connection or a quieter network helps.'
-    : '';
+  text(
+    'slow',
+    connection?.slow
+      ? 'Your upload is slow for hosting: with more than a few players, maps and pictures will ' +
+          'come slowly. A wired connection or a quieter network helps.'
+      : '',
+  );
 
   drawWifi(status);
 
   $('waiting-card').hidden = status.requests.length === 0;
-  $('waiting-title').textContent =
-    status.requests.length > 1 ? `Waiting to join (${status.requests.length})` : 'Waiting to join';
+  text(
+    'waiting-title',
+    status.requests.length > 1 ? `Waiting to join (${status.requests.length})` : 'Waiting to join',
+  );
   // Phones coming back on the wifi (after the laptop's address changed, say): one click.
   const returning = status.requests.filter((request) => request.wifi);
   $('all-back').hidden = returning.length < 2;
-  $('all-back').textContent = `Let all ${returning.length} back in`;
-  $('all-back').title = `${returning.map((r) => r.name).join(', ')}: phones that joined before, back on the wifi. New people stay below, one by one.`;
-  $('waiting').replaceChildren(
-    ...status.requests.map((request) => {
-      const row = document.createElement('li');
-      row.className = 'request';
-      const who = document.createElement('span');
-      const name = document.createElement('strong');
-      name.textContent = request.name;
-      const what = document.createElement('span');
-      what.className = 'muted';
-      what.textContent = ` ${request.classes || 'No class yet'} · ${request.table}${request.account ? '' : ' · guest'}${request.wifi ? ' · on the wifi' : ''}`;
-      who.append(name, what);
-      const buttons = document.createElement('span');
-      buttons.className = 'row';
-      for (const [label, accept] of [['Let in', true], ['Turn away', false]]) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = accept ? 'button button--main' : 'button';
-        button.textContent = label;
-        button.addEventListener('click', () =>
-          run('answer_request', { tableId: request.tableId, id: request.id, accept }),
-        );
-        buttons.append(button);
-      }
-      row.append(who, buttons);
-      return row;
-    }),
-  );
+  text('all-back', `Let all ${returning.length} back in`);
+  const title = `${returning.map((r) => r.name).join(', ')}: phones that joined before, back on the wifi. New people stay below, one by one.`;
+  if ($('all-back').title !== title) $('all-back').title = title;
+  list($('waiting'), status.requests, (request) => {
+    const row = document.createElement('li');
+    row.className = 'request';
+    const who = document.createElement('span');
+    const name = document.createElement('strong');
+    name.textContent = request.name;
+    const what = document.createElement('span');
+    what.className = 'muted';
+    what.textContent = ` ${request.classes || 'No class yet'} · ${request.table}${request.account ? '' : ' · guest'}${request.wifi ? ' · on the wifi' : ''}`;
+    who.append(name, what);
+    const buttons = document.createElement('span');
+    buttons.className = 'row';
+    for (const [label, accept] of [['Let in', true], ['Turn away', false]]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = accept ? 'button button--main' : 'button';
+      button.textContent = label;
+      button.addEventListener('click', () =>
+        run('answer_request', { tableId: request.tableId, id: request.id, accept }),
+      );
+      buttons.append(button);
+    }
+    row.append(who, buttons);
+    return row;
+  });
   $('offer').hidden = !status.linkOffer;
-  $('offer-website').textContent = status.linkOffer ?? '';
+  text('offer-website', status.linkOffer ?? '');
   $('paired').hidden = !status.website || status.pairing;
-  $('website').textContent = status.website ?? '';
+  text('website', status.website ?? '');
   $('unpaired').hidden = !!status.website || status.pairing;
   $('by-code').hidden = !!status.website || status.pairing;
   $('pairing').hidden = !status.pairing;
-  $('code').textContent = status.pairingCode ?? '....-....';
+  text('code', status.pairingCode ?? '....-....');
 
-  const list = $('tables');
-  list.replaceChildren(
-    ...status.tables.map((table) => {
-      const row = document.createElement('li');
-      const name = document.createElement('strong');
-      name.textContent = table.name;
-      const seats = document.createElement('span');
-      seats.className = 'muted';
-      seats.textContent = `${table.seats} ${table.seats === 1 ? 'player' : 'players'}`;
-      const save = document.createElement('button');
-      save.type = 'button';
-      save.className = 'link';
-      save.textContent = 'Back up';
-      save.addEventListener('click', () => backUp(table));
-      row.append(name, seats, save);
-      return row;
-    }),
-  );
+  list($('tables'), status.tables, (table) => {
+    const row = document.createElement('li');
+    const name = document.createElement('strong');
+    name.textContent = table.name;
+    const seats = document.createElement('span');
+    seats.className = 'muted';
+    seats.textContent = `${table.seats} ${table.seats === 1 ? 'player' : 'players'}`;
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'link';
+    save.textContent = 'Back up';
+    save.addEventListener('click', () => backUp(table));
+    row.append(name, seats, save);
+    return row;
+  });
   $('no-tables').hidden = status.tables.length > 0;
 
   const skipped = status.librarySkipped;
   $('library-skipped').hidden = skipped.length === 0;
-  $('library-skipped').textContent =
+  text(
+    'library-skipped',
     skipped.length === 1
       ? `One file in the picture library couldn't be added: ${skipped[0]}`
-      : `${skipped.length} files in the picture library couldn't be added: ${skipped.join('; ')}`;
+      : `${skipped.length} files in the picture library couldn't be added: ${skipped.join('; ')}`,
+  );
 
   $('start-on-open').checked = status.startOnOpen;
-  $('tray-note').textContent = status.hasTray
-    ? 'Closing this window keeps the app in the tray. Quit from the tray menu.'
-    : 'This system shows no tray icon, so closing this window only minimizes it.';
-  $('version').textContent = `Version ${status.version} · ${status.dataFolder}`;
+  text(
+    'tray-note',
+    status.hasTray
+      ? 'Closing this window keeps the app in the tray. Quit from the tray menu.'
+      : 'This system shows no tray icon, so closing this window only minimizes it.',
+  );
+  text('version', `Version ${status.version} · ${status.dataFolder}`);
 }
 
 // What the computer's firewall will do about phones, in plain words, with the command to
@@ -229,7 +256,7 @@ function drawWifi(status) {
   $('wifi-card').hidden = !status.hosting;
   if (!status.hosting) return;
   const toggle = $('wifi-toggle');
-  toggle.textContent = wifi.on ? 'Turn off' : 'Turn on';
+  text('wifi-toggle', wifi.on ? 'Turn off' : 'Turn on');
   toggle.classList.toggle('is-on', wifi.on);
   toggle.disabled = busy || (!wifi.on && (!wifi.network || !wifi.table));
   $('wifi-about').hidden = wifi.on;
@@ -256,10 +283,12 @@ function drawWifi(status) {
     $('room-code').dataset.made = wifi.roomCode ?? '';
     $('tv-code').innerHTML = wifi.tvCode ?? '';
   }
-  $('tv-address').textContent = wifi.address ?? '';
-  const names = (list) => (list.length ? list.join(', ') : 'nobody yet');
-  $('wifi-who').textContent =
-    `On the wifi: ${names(wifi.onWifi)}. Over the internet: ${names(wifi.onInternet)}.`;
+  text('tv-address', wifi.address ?? '');
+  const names = (people) => (people.length ? people.join(', ') : 'nobody yet');
+  text(
+    'wifi-who',
+    `On the wifi: ${names(wifi.onWifi)}. Over the internet: ${names(wifi.onInternet)}.`,
+  );
   $('wifi-nobody').hidden = !wifi.nobodyYet;
   // Drawn again only when the firewall changes, so an open "Do it by hand" stays open.
   const lines = $('wifi-nobody').querySelector('.firewall-lines');
@@ -287,7 +316,7 @@ async function refresh() {
     draw(await invoke('status'));
   } catch (error) {
     $('problem').hidden = false;
-    $('problem').textContent = String(error);
+    text('problem', String(error));
   }
 }
 
@@ -304,9 +333,9 @@ async function run(command, args) {
   await refresh();
 }
 
-function notice(text, bad = false) {
-  $('notice').hidden = !text;
-  $('notice').textContent = text ?? '';
+function notice(message, bad = false) {
+  $('notice').hidden = !message;
+  text('notice', message ?? '');
   $('notice').classList.toggle('is-bad', bad);
 }
 
@@ -352,7 +381,7 @@ $('unpair').addEventListener('click', () => {
   } catch {
     // Not a whole address: keep the plain words.
   }
-  $('unpair-ask-site').textContent = site;
+  text('unpair-ask-site', site);
   $('unpair-ask').showModal();
 });
 $('unpair-ask-keep').addEventListener('click', () => $('unpair-ask').close());

@@ -1,14 +1,40 @@
 name: Installers
 
 # Builds the window app's installers for Windows, macOS and Linux. Run it by hand from the
-# Actions tab, or push a tag like v0.1.0. The installers are attached to the run.
+# Actions tab to get them attached to the run, or push a tag like v0.1.0 to also make a draft
+# GitHub release with them, their checksums and a record of where they were built. The
+# release stays a draft until the owner reads it over and publishes it.
 on:
   workflow_dispatch:
   push:
     tags: ['v*']
 
+permissions:
+  contents: read
+
 jobs:
+  # A tag must say the version the app itself carries, or the installers would be named and
+  # labelled for another release.
+  version:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the app's version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          app=$(jq -r .version apps/desktop/tauri.conf.json)
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          echo "tag $tag, tauri.conf.json $app, Cargo.toml $crate"
+          if [ "$tag" != "$app" ] || [ "$tag" != "$crate" ]; then
+            echo "::error::Tag v$tag doesn't match the app's version ($app in tauri.conf.json, $crate in Cargo.toml). Change both, then tag again."
+            exit 1
+          fi
+
   build:
+    needs: version
+    # Built by hand there is no tag to check, so the version job is skipped, not failed.
+    if: always() && (needs.version.result == 'success' || needs.version.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -45,3 +71,44 @@ jobs:
             target/release/bundle/deb/*.deb
             target/release/bundle/rpm/*.rpm
             target/release/bundle/appimage/*.AppImage
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: installers
+          merge-multiple: true
+      # Tauri names the files after the app, spaces and all ("Yuki VTT Server_0.1.0_x64-setup.exe");
+      # GitHub would turn those into dots. Without them the names read the same everywhere.
+      - name: Names without spaces, and checksums
+        working-directory: installers
+        run: |
+          for file in ./*' '*; do
+            [ -e "$file" ] && mv -- "$file" "${file// /}"
+          done
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      # A signed record that each file was built here, from this tag's code, by this
+      # workflow. Anyone can check it: gh attestation verify <file> --repo <this repository>
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: installers/*
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" installers/* \
+            --draft $prerelease \
+            --title "Yuki VTT Server ${GITHUB_REF_NAME#v}" \
+            --notes-file .github/release-notes.md \
+            --generate-notes
