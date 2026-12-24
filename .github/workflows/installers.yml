@@ -86,28 +86,31 @@ jobs:
         with:
           path: installers
           merge-multiple: true
-      # Tauri names the files after the app, spaces and all ("Yuki VTT Server_0.1.0_x64-setup.exe");
-      # GitHub would turn those into dots. Without them the names read the same everywhere.
-      - name: Names without spaces, and checksums
-        working-directory: installers
+      # Each system's installers come in their own folders (nsis/, dmg/, deb/ ...); a release
+      # wants them side by side. Tauri also names them after the app, spaces and all ("Yuki VTT
+      # Server_0.1.0_x64-setup.exe"), which GitHub would turn into dots.
+      - name: Installers side by side, names without spaces, checksums
         run: |
-          for file in ./*' '*; do
-            [ -e "$file" ] && mv -- "$file" "${file// /}"
+          mkdir release
+          find installers -type f -print0 | while IFS= read -r -d '' file; do
+            name=$(basename "$file")
+            mv -- "$file" "release/${name// /}"
           done
+          cd release
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       # A signed record that each file was built here, from this tag's code, by this
       # workflow. Anyone can check it: gh attestation verify <file> --repo <this repository>
       - uses: actions/attest-build-provenance@v4
         with:
-          subject-path: installers/*
+          subject-path: release/*
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           prerelease=""
           case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" installers/* \
+          gh release create "$GITHUB_REF_NAME" release/* \
             --draft $prerelease \
             --title "Yuki VTT Server ${GITHUB_REF_NAME#v}" \
             --notes-file .github/release-notes.md \
