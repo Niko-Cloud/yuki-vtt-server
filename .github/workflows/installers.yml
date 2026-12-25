@@ -79,6 +79,9 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The whole history and its tags, to find what changed since the last version.
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: installers
@@ -101,6 +104,22 @@ jobs:
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: release/*
+      # The changes are the titles of the pull requests merged since the last version, one line
+      # each. Pull requests that only carry develop into main are left out.
+      - name: Changes since the last version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp .github/release-notes.md "$RUNNER_TEMP/notes.md"
+          last=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          git log --merges --format=%s "${last:+$last..}$GITHUB_REF_NAME" |
+            sed -n 's|^Merge pull request #\([0-9]*\) from [^/]*/\(.*\)$|\1 \2|p' |
+            while read -r number branch; do
+              case "$branch" in develop | main) continue ;; esac
+              title=$(gh pr view "$number" --json title --jq .title)
+              echo "- $title (#$number)"
+            done >> "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -110,5 +129,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" release/* \
             --draft $prerelease \
             --title "Yuki VTT Server ${GITHUB_REF_NAME#v}" \
-            --notes-file .github/release-notes.md \
-            --generate-notes
+            --notes-file "$RUNNER_TEMP/notes.md"
