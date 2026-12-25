@@ -3,14 +3,11 @@
 | Your computer | File |
 |---|---|
 | Windows | `YukiVTTServer_*_x64-setup.exe` (or the `.msi`) |
-| macOS | `YukiVTTServer_*.dmg` |
 | Linux | `.AppImage` (any distribution), `.deb` (Ubuntu, Debian) or `.rpm` (Fedora) |
 
 The installers aren't code-signed yet, so your computer may warn the first time:
 
 - **Windows:** "Windows protected your PC". Click **More info**, then **Run anyway**.
-- **macOS:** "can't be opened". Right-click the app, choose **Open**, then **Open** again (or
-  System Settings > Privacy & Security > **Open Anyway**).
 - **Linux:** make the AppImage runnable (`chmod +x`) and start it.
 
 ## Check your download
