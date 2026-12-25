@@ -1,6 +1,6 @@
 name: Installers
 
-# Builds the window app's installers for Windows, macOS and Linux. Run it by hand from the
+# Builds the window app's installers for Windows and Linux. Run it by hand from the
 # Actions tab to get them attached to the run, or push a tag like v0.1.0 to also make a draft
 # GitHub release with them, their checksums and a record of where they were built. The
 # release stays a draft until the owner reads it over and publishes it.
@@ -41,8 +41,6 @@ jobs:
         include:
           - os: windows-latest
             name: windows
-          - os: macos-latest
-            name: macos
           - os: ubuntu-22.04
             name: linux
     runs-on: ${{ matrix.os }}
@@ -67,7 +65,6 @@ jobs:
           path: |
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
-            target/release/bundle/dmg/*.dmg
             target/release/bundle/deb/*.deb
             target/release/bundle/rpm/*.rpm
             target/release/bundle/appimage/*.AppImage
@@ -86,7 +83,7 @@ jobs:
         with:
           path: installers
           merge-multiple: true
-      # Each system's installers come in their own folders (nsis/, dmg/, deb/ ...); a release
+      # Each system's installers come in their own folders (nsis/, msi/, deb/ ...); a release
       # wants them side by side. Tauri also names them after the app, spaces and all ("Yuki VTT
       # Server_0.1.0_x64-setup.exe"), which GitHub would turn into dots.
       - name: Installers side by side, names without spaces, checksums
