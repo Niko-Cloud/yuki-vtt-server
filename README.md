@@ -369,9 +369,11 @@ cd apps/desktop && cargo tauri build               # the installer for this syst
 The window is plain HTML, CSS and JavaScript in `apps/desktop/ui` (no npm, no bundler), in Tauri
 2.
 
-**Installers** for Windows, macOS and Linux are built on GitHub by the **Installers** workflow
+**Installers** for Windows and Linux are built on GitHub by the **Installers** workflow
 (Actions > Installers > Run workflow, or a tag like `v0.1.0`). They are not signed yet, so
-Windows and macOS warn before the first start.
+Windows warns before the first start. There is no macOS installer: an unsigned Mac app is hard
+to open, and signing one needs a paid Apple account. The code still builds on a Mac with
+`cargo tauri build`.
 
 **Linux:** the `.deb`, `.rpm` and plain program use the system's WebKitGTK 4.1 and are a few
 megabytes; the AppImage carries its own copy and is over 100 MB. The tray icon needs
@@ -529,7 +531,7 @@ pull requests into it.
 
 ## Roadmap
 
-- Signed installers for Windows and macOS.
+- Signed installers for Windows, and a macOS installer once it can be signed.
 - A stable address per DM (a named Cloudflare tunnel) instead of a new one each start.
 - Signed automatic updates, always with the DM's say-so.
 - Hex grids.
