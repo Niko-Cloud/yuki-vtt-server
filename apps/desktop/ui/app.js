@@ -5,6 +5,8 @@ const $ = (id) => document.getElementById(id);
 
 let latest = null;
 let busy = false;
+// How many of the app's update popups this window has shown.
+let updatesShown = 0;
 
 // The window redraws every two seconds. Text and lists change only when what they say does:
 // a rebuilt list would take keyboard focus off its buttons (and drop a click that lands mid
@@ -41,7 +43,9 @@ function draw(status) {
     text('state-title', 'Hosting is off');
     text(
       'state-note',
-      status.website
+      status.update
+        ? 'This version is no longer supported. Update it to host again; your tables are safe here.'
+        : status.website
         ? 'Your tables are safe here. Players can join once you start hosting.'
         : 'Connect to your account below, then start hosting.',
     );
@@ -54,12 +58,15 @@ function draw(status) {
       ? 'Starting...'
       : status.hosting
         ? 'Stop hosting'
-        : status.website
-          ? 'Start hosting'
-          : 'Connect your account first',
+        : status.update
+          ? 'Update to host'
+          : status.website
+            ? 'Start hosting'
+            : 'Connect your account first',
   );
   toggle.classList.toggle('is-on', status.hosting);
   toggle.disabled = working || (!status.hosting && !status.website);
+  drawUpdate(status);
   // Nobody left to lose the table: a question would only be in the way.
   if (!status.losing && $('stop-ask').open) $('stop-ask').close();
   text('stop-ask-who', status.losing ?? '');
@@ -169,6 +176,26 @@ function draw(status) {
       : 'This system shows no tray icon, so closing this window only minimizes it.',
   );
   text('version', `Version ${status.version} · ${status.dataFolder}`);
+}
+
+// The popup for a new version. It opens once each time the app asks for it, over a game too:
+// that one can finish, but the next needs the update.
+function drawUpdate(status) {
+  const popup = $('update');
+  if (!status.update) {
+    if (popup.open) popup.close();
+    return;
+  }
+  text(
+    'update-what',
+    status.hosting
+      ? `Version ${status.update} is out and you have ${status.version}. This game can go on; update before you host the next one.`
+      : `Version ${status.update} is out and you have ${status.version}, which is no longer supported. Update it to host your tables.`,
+  );
+  if (status.updateShown > updatesShown && !document.querySelector('dialog[open]')) {
+    updatesShown = status.updateShown;
+    popup.showModal();
+  }
 }
 
 // What the computer's firewall will do about phones, in plain words, with the command to
@@ -364,6 +391,8 @@ $('toggle').addEventListener('click', () => {
   else if (latest.losing) $('stop-ask').showModal();
   else run('stop_hosting');
 });
+$('update-get').addEventListener('click', () => run('open_update'));
+$('update-later').addEventListener('click', () => $('update').close());
 $('stop-ask-keep').addEventListener('click', () => $('stop-ask').close());
 $('stop-ask-go').addEventListener('click', () => {
   $('stop-ask').close();

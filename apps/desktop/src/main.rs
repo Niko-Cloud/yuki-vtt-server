@@ -15,9 +15,11 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_opener::OpenerExt;
 use yuki_vtt_server::host::{self, Running, TableCard};
 use yuki_vtt_server::lan::{self, setup};
-use yuki_vtt_server::{cloudflared, secrets, tunnel, website};
+use yuki_vtt_server::{cloudflared, secrets, tunnel, update, website};
 
 const PORT: u16 = 4610;
+// How often a running app looks for a new version.
+const UPDATE_CHECK: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// What the app keeps while it runs.
 struct Shared {
@@ -45,6 +47,10 @@ struct Notes {
     wifi_table: Option<String>,
     /// The network the DM picked for the wifi when there's more than one.
     wifi_adapter: Option<String>,
+    /// The version to update to before hosting again.
+    update: Option<String>,
+    /// Counts the times the update popup has to show, so the window shows it once for each.
+    update_shown: u32,
 }
 
 struct TrayLines {
@@ -80,6 +86,9 @@ struct Status {
     start_on_open: bool,
     has_tray: bool,
     version: &'static str,
+    /// The version to update to before hosting again; none when this is the latest.
+    update: Option<String>,
+    update_shown: u32,
     /// The wifi table: the switch, the codes and who is on it.
     wifi: Wifi,
 }
@@ -267,6 +276,8 @@ async fn status(shared: State<'_, Shared>) -> Result<Status, String> {
         pairing: notes.pairing,
         pairing_code: notes.pairing_code,
         problem: notes.problem,
+        update: notes.update,
+        update_shown: notes.update_shown,
         link_offer: notes.link_offer.map(|(site, _)| site),
         connection: notes.connection,
         screens: running
@@ -293,7 +304,7 @@ async fn status(shared: State<'_, Shared>) -> Result<Status, String> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_some(),
-        version: env!("CARGO_PKG_VERSION"),
+        version: update::VERSION,
     })
 }
 
@@ -322,8 +333,7 @@ async fn answer_request(
 /// Switches hosting on: gets cloudflared the first time, then starts the host with its tunnel.
 async fn start(app: &AppHandle) -> Result<(), String> {
     let shared = app.state::<Shared>();
-    let mut running = shared.running.lock().await;
-    if running.is_some() {
+    if shared.running.lock().await.is_some() {
         return Ok(());
     }
     note(&shared, |n| {
@@ -331,6 +341,18 @@ async fn start(app: &AppHandle) -> Result<(), String> {
         n.problem = None;
     });
     refresh_tray(app, false, None, 0);
+    // An old version doesn't host: the window pops up where to get the new one.
+    if let Some(latest) = check_update(&shared, true).await {
+        note(&shared, |n| n.starting = false);
+        refresh_tray(app, false, None, 0);
+        show_window(app);
+        return Err(update::refusal(&latest));
+    }
+    let mut running = shared.running.lock().await;
+    if running.is_some() {
+        note(&shared, |n| n.starting = false);
+        return Ok(());
+    }
     let started = async {
         if tunnel::find(&shared.data).is_none() {
             cloudflared::download(&shared.data).await?;
@@ -360,6 +382,27 @@ async fn start(app: &AppHandle) -> Result<(), String> {
             Err(problem)
         }
     }
+}
+
+// Looks for a new version. The popup shows when one is first seen, and with `always` each
+// time (the DM tried to start hosting).
+async fn check_update(shared: &Shared, always: bool) -> Option<String> {
+    let latest = update::needed(&shared.data).await;
+    note(shared, |n| {
+        if latest.is_some() && (always || n.update != latest) {
+            n.update_shown += 1;
+        }
+        n.update = latest.clone();
+    });
+    latest
+}
+
+/// The page with the latest installers.
+#[tauri::command]
+fn open_update(app: AppHandle) -> Result<(), String> {
+    app.opener()
+        .open_url(update::DOWNLOAD, None::<&str>)
+        .map_err(|error| format!("Couldn't open the browser: {error}"))
 }
 
 // Once the tunnel has its address, a look at the tunnel, the website and the upload, for the
@@ -1094,6 +1137,7 @@ fn main() {
             wifi_open_table,
             wifi_sign_everyone_out,
             open_table_page,
+            open_update,
             open_network_settings,
             fix_firewall
         ])
@@ -1165,6 +1209,16 @@ fn main() {
                     quit_app(&handle);
                 });
             }
+            // A new version may come out while the app runs. A game going on isn't stopped: the
+            // popup only says to update before the next one.
+            let updates = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let shared = updates.state::<Shared>();
+                    check_update(&shared, false).await;
+                    tokio::time::sleep(UPDATE_CHECK).await;
+                }
+            });
             tauri::async_runtime::spawn(async move {
                 let shared = handle.state::<Shared>();
                 if paired_website(&shared).is_some() && start_on_open(&shared) {
