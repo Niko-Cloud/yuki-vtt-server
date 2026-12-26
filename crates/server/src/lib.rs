@@ -35,6 +35,7 @@ pub mod state;
 pub mod tables;
 pub mod tiles;
 pub mod tunnel;
+pub mod update;
 pub mod web_picture;
 pub mod website;
 

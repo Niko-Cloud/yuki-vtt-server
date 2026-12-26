@@ -2,7 +2,7 @@
 //! say). It listens on this computer only; the tunnel is what lets players in.
 
 use std::path::PathBuf;
-use yuki_vtt_server::{backup, cloudflared, host, secrets, tunnel, website};
+use yuki_vtt_server::{backup, cloudflared, host, secrets, tunnel, update, website};
 
 const HELP: &str = "yuki-vtt-server: hosts Yuki Char Maker tables on this computer
 
@@ -181,6 +181,9 @@ async fn pair(options: Options) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(latest) = update::needed(&options.data).await {
+        return Err(format!("{}\n{}", update::refusal(&latest), update::DOWNLOAD).into());
+    }
     if options.tunnel && tunnel::find(&options.data).is_none() {
         println!("Getting cloudflared for the tunnel...");
         cloudflared::download(&options.data).await?;
