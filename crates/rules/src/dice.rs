@@ -1,5 +1,6 @@
 //! Dice rolls: "1d20+5", "2d6+3", "8d6", "1d8+1d6-1", and "4d6kh3" to keep the highest three.
-//! Only dice, whole numbers, + and - are understood. Rolls take their random numbers from
+//! "2d6ro2" rerolls each 1 and 2 once and "2d6mi3" counts anything lower as a 3 (Great Weapon
+//! Fighting, 2014 and 2024). The website reads the same text. Only dice, whole numbers, + and - are understood. Rolls take their random numbers from
 //! outside, so tests can fix them and the server can use the system's secure random.
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,10 @@ pub struct DiceTerm {
     pub sign: i32,
     /// Only the highest this many dice count; the rest are dropped.
     pub keep: Option<u32>,
+    /// Dice up to this number are rolled again, once.
+    pub reroll_to: Option<u32>,
+    /// A lower die counts as this.
+    pub least: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,9 +106,19 @@ pub fn parse_dice(text: &str) -> Option<Dice> {
             }
             Some((count, die_part)) => {
                 let count = if count.is_empty() { 1 } else { digits(count)? };
-                let (die, keep) = match die_part.split_once("kh") {
-                    Some((die, keep)) => (digits(die)?, Some(digits(keep)?)),
-                    None => (digits(die_part)?, None),
+                let rule = |name: &str| die_part.split_once(name);
+                let (mut keep, mut reroll_to, mut least) = (None, None, None);
+                let die = if let Some((die, n)) = rule("kh") {
+                    keep = Some(digits(n)?);
+                    digits(die)?
+                } else if let Some((die, n)) = rule("ro") {
+                    reroll_to = Some(digits(n)?);
+                    digits(die)?
+                } else if let Some((die, n)) = rule("mi") {
+                    least = Some(digits(n)?);
+                    digits(die)?
+                } else {
+                    digits(die_part)?
                 };
                 if !(1..=MOST_DICE).contains(&count) || !(2..=BIGGEST_DIE).contains(&die) {
                     return None;
@@ -111,11 +126,16 @@ pub fn parse_dice(text: &str) -> Option<Dice> {
                 if keep.is_some_and(|keep| keep < 1 || keep > count) {
                     return None;
                 }
+                if reroll_to.or(least).is_some_and(|n| n < 1 || n >= die) {
+                    return None;
+                }
                 dice.terms.push(DiceTerm {
                     count,
                     die,
                     sign,
                     keep,
+                    reroll_to,
+                    least,
                 });
             }
         }
@@ -159,6 +179,18 @@ pub fn roll(
                     results.remove(at);
                 }
                 dropped = lowest;
+            }
+            if let Some(most) = term.reroll_to {
+                for n in results.iter_mut().filter(|n| **n <= most) {
+                    dropped.push(*n);
+                    *n = die(term.die);
+                }
+            }
+            if let Some(least) = term.least {
+                for n in results.iter_mut().filter(|n| **n < least) {
+                    dropped.push(*n);
+                    *n = least;
+                }
             }
             if single && advantage != Advantage::Normal {
                 let other = die(term.die);
@@ -253,8 +285,23 @@ mod tests {
     #[test]
     fn refuses_what_isnt_a_roll() {
         for text in [
-            "", "abc", "2d", "d", "1d1", "101d6", "1d1001", "4d6kh5", "4d6kh0", "1d20++2", "1d20+",
+            "",
+            "abc",
+            "2d",
+            "d",
+            "1d1",
+            "101d6",
+            "1d1001",
+            "4d6kh5",
+            "4d6kh0",
+            "1d20++2",
+            "1d20+",
             "2x3",
+            "2d6ro0",
+            "2d6ro6",
+            "2d6mi6",
+            "2d6ro",
+            "2d6ro2mi3",
         ] {
             assert_eq!(parse_dice(text), None, "{text}");
         }
@@ -307,6 +354,31 @@ mod tests {
         assert_eq!(result.total, 13);
         assert_eq!(result.dice[0].results, vec![6, 2, 5]);
         assert_eq!(result.dice[0].dropped, vec![2]);
+    }
+
+    #[test]
+    fn rerolls_low_dice_once() {
+        let result = roll(
+            &parse_dice("2d6ro2+3").unwrap(),
+            Advantage::Normal,
+            true,
+            faces(&[1, 5, 2, 6, 2, 4]),
+        );
+        assert_eq!(result.dice[0].results, vec![2, 5, 4, 6]);
+        assert_eq!(result.total, 20);
+        assert_eq!(roll_detail(&result), "[2, 5, 4, 6 / 1, 2] + 3");
+    }
+
+    #[test]
+    fn counts_low_dice_as_the_least() {
+        let result = roll(
+            &parse_dice("2d6mi3+3").unwrap(),
+            Advantage::Normal,
+            false,
+            faces(&[1, 5]),
+        );
+        assert_eq!(result.total, 11);
+        assert_eq!(roll_detail(&result), "[3, 5 / 1] + 3");
     }
 
     #[test]
