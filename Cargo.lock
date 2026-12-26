@@ -6197,7 +6197,7 @@ dependencies = [
 
 [[package]]
 name = "yuki-vtt-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "qrcode",
  "serde",
@@ -6217,7 +6217,7 @@ dependencies = [
 
 [[package]]
 name = "yuki-vtt-rules"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -6225,7 +6225,7 @@ dependencies = [
 
 [[package]]
 name = "yuki-vtt-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "brotli 8.0.4",

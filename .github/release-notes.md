@@ -16,7 +16,7 @@ The installers aren't code-signed yet, so your computer may warn the first time:
 built it from this release's code; check one with the GitHub CLI:
 
 ```sh
-gh attestation verify YukiVTTServer_0.1.0_x64-setup.exe --repo Niko-Cloud/yuki-vtt-server
+gh attestation verify YukiVTTServer_0.1.1_x64-setup.exe --repo Niko-Cloud/yuki-vtt-server
 ```
 
 ## Privacy
