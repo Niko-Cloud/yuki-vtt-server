@@ -64,7 +64,7 @@ yourself.
 ### Every connection it opens
 
 The host makes outgoing connections in exactly these places. There is no other networking code
-in the program: every `reqwest` client is in one of the five files named here, and the tunnel is
+in the program: every `reqwest` client is in one of the six files named here, and the tunnel is
 the only program it starts that talks to the network.
 
 | # | To | When | What is sent | What comes back | Code |
@@ -77,6 +77,7 @@ the only program it starts that talks to the network.
 | 6 | **GitHub**, `github.com/cloudflare/cloudflared/releases/download/2026.11.1/...` | Only if `cloudflared` isn't installed: once, the first time you host | Nothing but the download request | The official `cloudflared` file, checked against the SHA-256 written in the code before it is kept | `crates/server/src/cloudflared.rs` |
 | 7 | **A web address you paste** into the picture library | Only when the DM asks for a picture from a web address | Nothing but the request | The picture (12 MB at most, 3 redirects at most, ports 80 and 443 only) | `crates/server/src/web_picture.rs` |
 | 8 | **The paired website**, `GET /host-pack.json` and the files it lists | When hosting starts with the internet, then once a day | Nothing but the requests | The website's own web app (about 3 MB), for [the wifi table](#the-wifi-table); only files that changed are fetched, each checked against the SHA-256 in the list before the new copy replaces the old one | `crates/server/src/pack.rs` |
+| 9 | **The paired website**, `GET /api/hosts/app` | When the app opens, when hosting starts, and once an hour while the window app runs | Nothing but the request | The latest released version, kept in the data folder. An older app doesn't start hosting until it is updated; a game going on is never stopped | `crates/server/src/update.rs` |
 
 Every request it makes says `yuki-vtt-server/<version>` as its user agent. No cookies, no
 account details, no identifiers of you or your players are added to any of them.
@@ -360,6 +361,8 @@ cd apps/desktop && cargo tauri build               # the installer for this syst
   whenever the app opens.
 - Shows the tunnel address, the connection check, and people waiting to join (with a
   notification), with **Let in** and **Turn away**.
+- **Asks for updates:** only the latest version can start hosting. When a newer one is out, a popup
+  says so and opens the releases page. A game already going on can finish first.
 - **Back up** and **Restore** a table; open the library, backups or data folder.
 - Closing the window keeps it in the tray; **Quit** stops hosting. Opening the app again shows
   the one already running.
@@ -462,7 +465,7 @@ notices while it runs and on the next start. Uploads from the website land in th
 | `pictures.rs`, `library.rs`, `served.rs`, `web_picture.rs` | Uploads, the library folder, the WebP copies, pictures from a web address |
 | `events.rs`, `delta.rs` | The WebSocket live channel, and sending only what changed |
 | `access.rs`, `secrets.rs`, `snapshot.rs`, `limits.rs` | Who may do what, secret files, signed characters, rate limits |
-| `website.rs`, `tunnel.rs`, `cloudflared.rs`, `connection.rs` | Pairing and check-ins, the tunnel, downloading cloudflared, the connection check |
+| `website.rs`, `tunnel.rs`, `cloudflared.rs`, `connection.rs`, `update.rs` | Pairing and check-ins, the tunnel, downloading cloudflared, the connection check, asking for updates |
 | `backup.rs`, `awake.rs`, `host.rs` | Backups, keep-awake, starting and stopping |
 | `crates/server/tests` | Integration tests over the real router, including the leak test and a stress test |
 | `apps/desktop` | The window and tray app (Tauri 2) |
