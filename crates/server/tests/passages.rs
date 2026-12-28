@@ -58,6 +58,18 @@ async fn takes_a_token_through_a_passage_on_its_map_or_to_another_its_player_see
             .cloned()
     };
     let shown = scene_of(As::Dm, Some(cave.clone())).await;
+    // One taken off and put back while the other still stands there: each keeps a square.
+    let first = token_of(&shown, &tam_seat).unwrap();
+    let path = format!("{}/tokens/{}", at(&cave), first["id"].as_str().unwrap());
+    call(&app, As::Dm, "DELETE", &path, None).await;
+    let path = format!("{}/tokens/party", at(&cave));
+    call(&app, As::Dm, "POST", &path, None).await;
+    let shown = scene_of(As::Dm, Some(cave.clone())).await;
+    let (a, b) = (
+        token_of(&shown, &tam_seat).unwrap(),
+        token_of(&shown, &wren_seat).unwrap(),
+    );
+    assert_ne!((&a["x"], &a["y"]), (&b["x"], &b["y"]));
     let tam_token = token_of(&shown, &tam_seat).unwrap()["id"]
         .as_str()
         .unwrap()
