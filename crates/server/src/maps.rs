@@ -1389,7 +1389,22 @@ pub async fn add_token(
     })
 }
 
-/// Every seated character not on this map yet gets a token, along the top row.
+/// The first square from `from` on, row by row, that no token stands on.
+fn free_square(tokens: &[Token], (columns, rows): (u32, u32), from: u32) -> (f64, f64) {
+    let taken = |x: f64, y: f64| {
+        tokens
+            .iter()
+            .any(|t| t.x < x + 1.0 && t.x + t.size > x && t.y < y + 1.0 && t.y + t.size > y)
+    };
+    (0..rows)
+        .flat_map(|y| (0..columns).map(move |x| (f64::from(x), f64::from(y))))
+        .skip(from as usize)
+        .find(|&(x, y)| !taken(x, y))
+        .unwrap_or((f64::from(from), 0.0))
+}
+
+/// Every seated character not on this map yet gets a token, along the top row, past whoever
+/// stands there already.
 pub async fn place_party(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1427,12 +1442,13 @@ pub async fn place_party(
             .into_iter()
             .filter(|(seat, _)| !placed.contains(seat));
         for (i, (seat, name)) in newcomers.enumerate() {
+            let (x, y) = free_square(&map.tokens, map.cells(), i as u32);
             let name: String = name.chars().take(60).collect();
             let token = Token {
                 id: format!("tok-{}", ids::id()),
                 name,
-                x: i as f64,
-                y: 0.0,
+                x,
+                y,
                 size: 1.0,
                 color: TOKEN_COLORS[0].into(),
                 seat_id: Some(seat),
