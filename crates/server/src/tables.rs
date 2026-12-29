@@ -419,8 +419,8 @@ pub async fn unban(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /api/tables/{id}/seats/{seat}/change`: damage, healing, temporary hit points or
-/// conditions from the DM. The player's sheet picks the new play state up from its seat. On
+/// `POST /api/tables/{id}/seats/{seat}/change`: damage, healing, temporary hit points,
+/// conditions or edits on the full sheet from the DM. The player's sheet picks the new play state up from its seat. On
 /// the wifi table a player makes these changes to their own seat too: their sheet's saves go
 /// through the website, which a night with no internet doesn't have.
 pub async fn change(
@@ -432,7 +432,8 @@ pub async fn change(
 ) -> Result<Json<Value>> {
     let access = access::at_table(&state, &id, &credentials(&headers))?;
     let own = door == Door::Wifi && !access.screen && access.seat_ids.contains(&seat);
-    if !access.runs() && !own {
+    let sheet_edit = matches!(change, TableChange::Play { .. });
+    if !access.runs() && (!own || sheet_edit) {
         return Err(AppError::forbidden("Only the DM can do that"));
     }
     match &change {
