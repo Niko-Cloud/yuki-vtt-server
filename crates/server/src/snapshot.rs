@@ -316,6 +316,38 @@ impl Snapshot {
                 .cloned()
                 .unwrap_or_else(|| json!({ "successes": 0, "failures": 0 })),
         );
+        // What the DM changed on the full sheet: the website counted these when the player last
+        // saved.
+        if let Some(inspired) = state.get("inspiration") {
+            member.insert("inspiration".into(), inspired.clone());
+        }
+        let left = |total: &Value, spent: Option<i64>| {
+            json!((total.as_i64().unwrap_or(0) - spent.unwrap_or(0)).max(0))
+        };
+        if let Some(Value::Array(slots)) = member.get_mut("spellSlots") {
+            for slot in slots {
+                let spent = slot["level"]
+                    .as_u64()
+                    .and_then(|level| usize::try_from(level).ok()?.checked_sub(1))
+                    .and_then(|i| state.get("spentSpellSlots")?.get(i)?.as_i64());
+                if spent.is_some() {
+                    slot["left"] = left(&slot["total"], spent);
+                }
+            }
+        }
+        if let (Some(pact @ Value::Object(_)), Some(spent)) = (
+            member.get_mut("pactSlots"),
+            state.get("spentPactSlots").and_then(Value::as_i64),
+        ) {
+            pact["left"] = left(&pact["total"], Some(spent));
+        }
+        if let (Some(total), Some(Value::Object(spent))) = (
+            member.get("hitDiceTotal").cloned(),
+            state.get("spentHitDice"),
+        ) {
+            let spent = spent.values().filter_map(Value::as_i64).sum();
+            member.insert("hitDiceLeft".into(), left(&total, Some(spent)));
+        }
         Value::Object(member)
     }
 }

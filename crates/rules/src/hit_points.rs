@@ -1,6 +1,8 @@
 //! What the DM may change on a seated character from the table: damage, healing, temporary
-//! hit points and conditions. The character's play state is kept as the website sent it; only
+//! hit points and conditions, or an edit on the full sheet. The character's play state is kept as the website sent it; only
 //! the fields these changes touch are read or written, so nothing else is lost on the way back.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -20,6 +22,12 @@ pub enum TableChange {
     Conditions {
         conditions: Vec<String>,
         exhaustion: u32,
+    },
+    /// Edits on the full sheet (slots, uses, a rest): the play state the DM's page had, and
+    /// what it is now.
+    Play {
+        base: Map<String, Value>,
+        state: Map<String, Value>,
     },
 }
 
@@ -94,7 +102,73 @@ pub fn apply(state: &Map<String, Value>, sheet: Sheet, change: &TableChange) -> 
             next.insert("exhaustion".into(), json!(exhaustion));
             next
         }
+        TableChange::Play { base, state: dm } => merge_play(base, state, dm),
     }
+}
+
+/// The DM's edits over a play state that may have changed since `base`: what the DM changed is
+/// theirs, the rest stays. Hit points lost on both sides add up, and conditions and states are
+/// each on their own, as on the website (mergeCountedState).
+fn merge_play(
+    base: &Map<String, Value>,
+    now: &Map<String, Value>,
+    dm: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut merged = now.clone();
+    let keys: BTreeSet<&String> = base.keys().chain(dm.keys()).collect();
+    for key in keys {
+        let (was, wanted) = (base.get(key), dm.get(key));
+        if was == wanted {
+            continue;
+        }
+        let here = now.get(key);
+        let value = match key.as_str() {
+            "currentHitPoints" => match (
+                was.and_then(Value::as_i64),
+                here.and_then(Value::as_i64),
+                wanted.and_then(Value::as_i64),
+            ) {
+                (Some(was), Some(here), Some(wanted)) => Some(json!(
+                    wanted.saturating_add(here).saturating_sub(was).max(0)
+                )),
+                _ => wanted.cloned(),
+            },
+            "conditions" => Some(merge_list(was, here, wanted, |entry| Some(entry))),
+            "states" => Some(merge_list(was, here, wanted, |entry| entry.get("id"))),
+            _ => wanted.cloned(),
+        };
+        match value {
+            Some(value) => merged.insert(key.clone(), value),
+            None => merged.remove(key),
+        };
+    }
+    merged
+}
+
+// Entry by entry: what the DM took off goes, what they changed or put on is theirs.
+fn merge_list(
+    was: Option<&Value>,
+    here: Option<&Value>,
+    wanted: Option<&Value>,
+    id: impl Fn(&Value) -> Option<&Value>,
+) -> Value {
+    let list = |side: Option<&Value>| side.and_then(Value::as_array).cloned().unwrap_or_default();
+    let (was, here, wanted) = (list(was), list(here), list(wanted));
+    let find = |side: &[Value], entry: &Value| side.iter().find(|e| id(e) == id(entry)).cloned();
+    let mut merged: Vec<Value> = here
+        .iter()
+        .filter_map(|entry| match (find(&was, entry), find(&wanted, entry)) {
+            (Some(_), None) => None,
+            (Some(before), Some(after)) if before == after => Some(entry.clone()),
+            (_, Some(after)) => Some(after),
+            (None, None) => Some(entry.clone()),
+        })
+        .collect();
+    let added = wanted
+        .iter()
+        .filter(|entry| find(&here, entry).is_none() && find(&was, entry).is_none());
+    merged.extend(added.cloned());
+    Value::Array(merged)
 }
 
 // Temporary hit points go first. At 0 concentration ends; otherwise a concentrating

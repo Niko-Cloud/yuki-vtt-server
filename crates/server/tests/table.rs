@@ -875,6 +875,67 @@ async fn the_dms_damage_reaches_the_players_sheet_and_survives_their_save() {
 }
 
 #[tokio::test]
+async fn the_dm_edits_the_full_sheet_beside_the_players_own_changes() {
+    let app = host();
+    let t = table(&app).await;
+    let (seat, token) = join(&app, &t.invite, "Tam", "user-1").await;
+    let path = format!("/tables/{}/seats/{seat}/change", t.id);
+    let edit = |base: Value, state: Value| json!({ "kind": "play", "base": base, "state": state });
+
+    let base = fresh();
+    let mut hurt = base.clone();
+    hurt["currentHitPoints"] = json!(20);
+    hurt["conditions"] = json!(["prone"]);
+    let (status, member) = call(
+        &app,
+        As::Dm,
+        "POST",
+        &path,
+        Some(edit(base.clone(), hurt.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(member["hitPoints"]["current"], 20);
+
+    // Two pages open at once, both from the same state: the damage adds up, both conditions stay.
+    let mut one = hurt.clone();
+    one["currentHitPoints"] = json!(15);
+    one["conditions"] = json!(["prone", "poisoned"]);
+    let mut other = hurt.clone();
+    other["currentHitPoints"] = json!(17);
+    other["conditions"] = json!(["blinded"]);
+    other["inspiration"] = json!(true);
+    for state in [one, other] {
+        call(&app, As::Dm, "POST", &path, Some(edit(hurt.clone(), state))).await;
+    }
+    let (_, pulled) = call(&app, As::Seat(&token), "GET", "/seat", None).await;
+    assert_eq!(pulled["state"]["currentHitPoints"], 12);
+    assert_eq!(
+        pulled["state"]["conditions"],
+        json!(["poisoned", "blinded"])
+    );
+    let (_, party) = call(
+        &app,
+        As::Dm,
+        "GET",
+        &format!("/tables/{}/party", t.id),
+        None,
+    )
+    .await;
+    assert_eq!(party["members"][0]["member"]["inspiration"], true);
+
+    let (status, _) = call(
+        &app,
+        As::Seat(&token),
+        "POST",
+        &path,
+        Some(edit(base.clone(), base)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn runs_a_fight_for_the_dm_only() {
     let app = host();
     let t = table(&app).await;
