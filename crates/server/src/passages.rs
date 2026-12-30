@@ -347,8 +347,26 @@ pub async fn through(
     Json(body): Json<Through>,
 ) -> Result<StatusCode> {
     let access = access::at_table(&state, &id, &credentials(&headers))?;
-    go_through(&state, &access, &id, &scene, &token_id, &body.passage, None)?;
+    in_one_go(&state, &id, |db| {
+        go_through(db, &access, &id, &scene, &token_id, &body.passage, None)
+    })?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// Moves between maps are saved together or not at all, and the table hears of them once.
+fn in_one_go(
+    state: &AppState,
+    table_id: &str,
+    moves: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    {
+        let db = state.db();
+        let tx = db.unchecked_transaction()?;
+        moves(&tx)?;
+        tx.commit()?;
+    }
+    state.events.changed(table_id);
+    Ok(())
 }
 
 /// A token that stopped on a passage that goes at once (or a hidden one, a trapdoor) goes
@@ -377,7 +395,9 @@ pub fn fall_through(
             .map(|p| p.id.clone())
     };
     match trap {
-        Some(passage) => go_through(state, access, table_id, scene_id, token_id, &passage, None),
+        Some(passage) => in_one_go(state, table_id, |db| {
+            go_through(db, access, table_id, scene_id, token_id, &passage, None)
+        }),
         None => Ok(()),
     }
 }
@@ -385,7 +405,7 @@ pub fn fall_through(
 // A token through a passage. `party` is the DM sending the party: from wherever it stands, to
 // its own square by the far end (the nth round it), with one line in the log for them all.
 fn go_through(
-    state: &AppState,
+    db: &Connection,
     access: &Access,
     table_id: &str,
     scene_id: &str,
@@ -393,138 +413,134 @@ fn go_through(
     passage_id: &str,
     party: Option<usize>,
 ) -> Result<()> {
-    {
-        let db = state.db();
-        if !access.runs() && scene_for(&db, access, table_id)?.as_deref() != Some(scene_id) {
-            return Err(AppError::not_found("That map is gone"));
+    if !access.runs() && scene_for(db, access, table_id)?.as_deref() != Some(scene_id) {
+        return Err(AppError::not_found("That map is gone"));
+    }
+    let mut map = load(db, table_id, scene_id)?;
+    let token = map
+        .tokens
+        .iter()
+        .find(|t| t.id == token_id && (access.runs() || t.hidden != Some(true)))
+        .cloned()
+        .ok_or_else(|| AppError::not_found("That token is gone"))?;
+    let mine = token
+        .seat_id
+        .iter()
+        .chain(token.moved_by.iter().flatten())
+        .any(|seat| access.seat_ids.contains(seat));
+    allow(
+        access.may("move-any") || (mine && access.may("move-own")),
+        "move it",
+    )?;
+    let passage = map
+        .passages
+        .iter()
+        .find(|p| p.id == passage_id)
+        .cloned()
+        .ok_or_else(|| AppError::bad("That passage leads nowhere"))?;
+    let to = passage
+        .to
+        .clone()
+        .ok_or_else(|| AppError::bad("That passage leads nowhere"))?;
+    if passage.locked == Some(true) && !access.runs() {
+        return Err(AppError::bad(format!("{} is locked", passage.name)));
+    }
+    if party.is_none() && !on_passage(&map, &token, &passage) {
+        return Err(AppError::bad(format!(
+            "{} isn't at {}",
+            token.name, passage.name
+        )));
+    }
+    let mut there = if to.map == scene_id {
+        map.clone()
+    } else {
+        load(db, table_id, &to.map).map_err(|_| AppError::bad("Where it led is gone"))?
+    };
+    let end = there
+        .passages
+        .iter()
+        .find(|p| p.id == to.passage)
+        .cloned()
+        .ok_or_else(|| AppError::bad("Where it led is gone"))?;
+    // Its middle on the far end, on whole cells (half cells for a tiny token).
+    let spot = |on: &TableMap, size: f64| {
+        let step = if size < 1.0 { 0.5 } else { 1.0 };
+        let cell = |at: f64, offset: u32| {
+            (((at - f64::from(offset)) / f64::from(on.grid.size) - size / 2.0) / step).round()
+                * step
+        };
+        let (dx, dy) = AROUND[party.unwrap_or(0) % AROUND.len()];
+        (
+            (cell(end.x, on.grid.offset_x) + dx).max(0.0),
+            (cell(end.y, on.grid.offset_y) + dy).max(0.0),
+        )
+    };
+    // Who went where, in the log: the DM alone hears of a hidden passage.
+    if party.is_none() {
+        let place = if to.map == scene_id {
+            String::new()
+        } else {
+            format!(" to {}", map_name(db, table_id, &to.map))
+        };
+        note(
+            db,
+            table_id,
+            &format!("{} went through {}{place}.", token.name, passage.name),
+            &passage,
+        )?;
+    }
+    let riders = crate::maps::carried_by(&map.tokens, token_id);
+    let (x, y) = spot(&there, token.size);
+    let (dx, dy) = (x - token.x, y - token.y);
+    let moved = |t: &Token, on: &TableMap| {
+        let mut t = t.clone();
+        if t.id == token_id {
+            (t.x, t.y) = (x, y);
+        } else if follows(&t, "position") {
+            (t.x, t.y) = ((t.x + dx).max(0.0), (t.y + dy).max(0.0));
         }
-        let mut map = load(&db, table_id, scene_id)?;
-        let token = map
+        on.keep_token(t)
+    };
+    if to.map == scene_id {
+        let tokens = map.tokens.clone();
+        map.tokens = tokens
+            .iter()
+            .map(|t| {
+                if t.id == token_id || riders.contains(&t.id) {
+                    moved(t, &map)
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
+        store(db, scene_id, &map)?;
+    } else {
+        // Onto the other map: off this one with its riders, on there by the far end. A
+        // character already on that map is moved there instead of copied.
+        let going: Vec<Token> = map
             .tokens
             .iter()
-            .find(|t| t.id == token_id && (access.runs() || t.hidden != Some(true)))
+            .filter(|t| t.id == token_id || riders.contains(&t.id))
             .cloned()
-            .ok_or_else(|| AppError::not_found("That token is gone"))?;
-        let mine = token
-            .seat_id
-            .iter()
-            .chain(token.moved_by.iter().flatten())
-            .any(|seat| access.seat_ids.contains(seat));
-        allow(
-            access.may("move-any") || (mine && access.may("move-own")),
-            "move it",
-        )?;
-        let passage = map
-            .passages
-            .iter()
-            .find(|p| p.id == passage_id)
-            .cloned()
-            .ok_or_else(|| AppError::bad("That passage leads nowhere"))?;
-        let to = passage
-            .to
-            .clone()
-            .ok_or_else(|| AppError::bad("That passage leads nowhere"))?;
-        if passage.locked == Some(true) && !access.runs() {
-            return Err(AppError::bad(format!("{} is locked", passage.name)));
-        }
-        if party.is_none() && !on_passage(&map, &token, &passage) {
-            return Err(AppError::bad(format!(
-                "{} isn't at {}",
-                token.name, passage.name
-            )));
-        }
-        let mut there = if to.map == scene_id {
-            map.clone()
-        } else {
-            load(&db, table_id, &to.map).map_err(|_| AppError::bad("Where it led is gone"))?
-        };
-        let end = there
-            .passages
-            .iter()
-            .find(|p| p.id == to.passage)
-            .cloned()
-            .ok_or_else(|| AppError::bad("Where it led is gone"))?;
-        // Its middle on the far end, on whole cells (half cells for a tiny token).
-        let spot = |on: &TableMap, size: f64| {
-            let step = if size < 1.0 { 0.5 } else { 1.0 };
-            let cell = |at: f64, offset: u32| {
-                (((at - f64::from(offset)) / f64::from(on.grid.size) - size / 2.0) / step).round()
-                    * step
-            };
-            let (dx, dy) = AROUND[party.unwrap_or(0) % AROUND.len()];
-            (
-                (cell(end.x, on.grid.offset_x) + dx).max(0.0),
-                (cell(end.y, on.grid.offset_y) + dy).max(0.0),
-            )
-        };
-        // Who went where, in the log: the DM alone hears of a hidden passage.
-        if party.is_none() {
-            let place = if to.map == scene_id {
-                String::new()
-            } else {
-                format!(" to {}", map_name(&db, table_id, &to.map))
-            };
-            note(
-                &db,
-                table_id,
-                &format!("{} went through {}{place}.", token.name, passage.name),
-                &passage,
+            .collect();
+        map.tokens.retain(|t| !going.iter().any(|g| g.id == t.id));
+        store(db, scene_id, &map)?;
+        let arriving: Vec<Token> = going.iter().map(|t| moved(t, &there)).collect();
+        there.tokens.retain(|t| {
+            !arriving
+                .iter()
+                .any(|a| a.id == t.id || (a.seat_id.is_some() && a.seat_id == t.seat_id))
+        });
+        there.tokens.extend(arriving);
+        store(db, &to.map, &there)?;
+        // Its player sees that map now.
+        if let Some(seat) = &token.seat_id {
+            db.execute(
+                "UPDATE seats SET scene_id = ?3 WHERE table_id = ?1 AND id = ?2",
+                params![table_id, seat, to.map],
             )?;
         }
-        let riders = crate::maps::carried_by(&map.tokens, token_id);
-        let (x, y) = spot(&there, token.size);
-        let (dx, dy) = (x - token.x, y - token.y);
-        let moved = |t: &Token, on: &TableMap| {
-            let mut t = t.clone();
-            if t.id == token_id {
-                (t.x, t.y) = (x, y);
-            } else if follows(&t, "position") {
-                (t.x, t.y) = ((t.x + dx).max(0.0), (t.y + dy).max(0.0));
-            }
-            on.keep_token(t)
-        };
-        if to.map == scene_id {
-            let tokens = map.tokens.clone();
-            map.tokens = tokens
-                .iter()
-                .map(|t| {
-                    if t.id == token_id || riders.contains(&t.id) {
-                        moved(t, &map)
-                    } else {
-                        t.clone()
-                    }
-                })
-                .collect();
-            store(&db, scene_id, &map)?;
-        } else {
-            // Onto the other map: off this one with its riders, on there by the far end. A
-            // character already on that map is moved there instead of copied.
-            let going: Vec<Token> = map
-                .tokens
-                .iter()
-                .filter(|t| t.id == token_id || riders.contains(&t.id))
-                .cloned()
-                .collect();
-            map.tokens.retain(|t| !going.iter().any(|g| g.id == t.id));
-            store(&db, scene_id, &map)?;
-            let arriving: Vec<Token> = going.iter().map(|t| moved(t, &there)).collect();
-            there.tokens.retain(|t| {
-                !arriving
-                    .iter()
-                    .any(|a| a.id == t.id || (a.seat_id.is_some() && a.seat_id == t.seat_id))
-            });
-            there.tokens.extend(arriving);
-            store(&db, &to.map, &there)?;
-            // Its player sees that map now.
-            if let Some(seat) = &token.seat_id {
-                db.execute(
-                    "UPDATE seats SET scene_id = ?3 WHERE table_id = ?1 AND id = ?2",
-                    params![table_id, seat, to.map],
-                )?;
-            }
-        }
     }
-    state.events.changed(table_id);
     Ok(())
 }
 
@@ -648,55 +664,47 @@ pub async fn party_through(
     Path((id, scene, passage_id)): Path<(String, String, String)>,
 ) -> Result<StatusCode> {
     let access = access::runner(&state, &id, &credentials(&headers))?;
-    let (party, passage) = {
-        let db = state.db();
-        let map = load(&db, &id, &scene)?;
+    in_one_go(&state, &id, |db| {
+        let map = load(db, &id, &scene)?;
         let passage = map
             .passages
             .iter()
             .find(|p| p.id == passage_id)
-            .cloned()
             .ok_or_else(|| AppError::not_found("That passage is gone"))?;
-        let party: Vec<String> = map
+        let to = passage
+            .to
+            .as_ref()
+            .ok_or_else(|| AppError::bad("That passage leads nowhere"))?;
+        let party: Vec<&Token> = map
             .tokens
             .iter()
             .filter(|t| t.seat_id.is_some() && t.attached_to.is_none())
-            .map(|t| t.id.clone())
             .collect();
-        (party, passage)
-    };
-    let to = passage
-        .to
-        .clone()
-        .ok_or_else(|| AppError::bad("That passage leads nowhere"))?;
-    if party.is_empty() {
-        return Err(AppError::bad("No character is on this map"));
-    }
-    for (place, token) in party.iter().enumerate() {
-        go_through(
-            &state,
-            &access,
-            &id,
-            &scene,
-            token,
-            &passage_id,
-            Some(place),
-        )?;
-    }
-    {
-        let db = state.db();
+        if party.is_empty() {
+            return Err(AppError::bad("No character is on this map"));
+        }
+        for (place, token) in party.iter().enumerate() {
+            go_through(
+                db,
+                &access,
+                &id,
+                &scene,
+                &token.id,
+                &passage_id,
+                Some(place),
+            )?;
+        }
         let place = if to.map == scene {
             String::new()
         } else {
-            format!(" to {}", map_name(&db, &id, &to.map))
+            format!(" to {}", map_name(db, &id, &to.map))
         };
         note(
-            &db,
+            db,
             &id,
             &format!("The party went through {}{place}.", passage.name),
-            &passage,
-        )?;
-    }
-    state.events.changed(&id);
+            passage,
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
