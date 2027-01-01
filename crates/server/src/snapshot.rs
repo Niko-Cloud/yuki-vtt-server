@@ -183,6 +183,7 @@ impl Snapshot {
             "seatId": seat_id,
             "permissions": permissions,
             "name": self.summary.name,
+            "race": self.member.get("race").cloned().unwrap_or(Value::Null),
             "classes": self.summary.classes,
             "hitPoints": self.hit_points(),
             "armorClass": self.summary.armor_class,

@@ -207,7 +207,8 @@ before it is sent**. A player never receives:
 - secret doors, DM notes, hidden areas, hidden drawings, light markers;
 - hidden rolls (until the DM reveals them) and whispers to someone else;
 - handouts not yet shown, prefabs, pictures from the DM's other tables;
-- monsters' hit points and armour class, and the names of hidden monsters in the initiative list.
+- monsters' hit points and armour class, and the names of hidden monsters in the initiative list;
+- that a character the DM plays has a sheet: it looks like any monster, until the DM shows it.
 
 The test `never_lets_a_dm_only_thing_reach_a_player` in `crates/server/tests/maps.rs` builds a
 table holding every one of these, marked `SECRET-...`, and fails if any of them shows up in a

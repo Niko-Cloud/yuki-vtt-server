@@ -10,7 +10,7 @@ use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use yuki_vtt_rules::hit_points::{self, TableChange};
@@ -111,7 +111,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<J
     let db = state.db();
     let mut rows = db.prepare(
         "SELECT t.id, t.name, t.edition, t.invite_token, t.locked, t.updated_at,
-                (SELECT COUNT(*) FROM seats s WHERE s.table_id = t.id)
+                (SELECT COUNT(*) FROM seats s WHERE s.table_id = t.id AND s.kind != 'npc')
          FROM tables t ORDER BY t.updated_at DESC",
     )?;
     let tables = rows
@@ -298,7 +298,7 @@ pub async fn set_role(
         return Err(AppError::bad("A seat is a player or a co-DM"));
     }
     seat_found(state.db().execute(
-        "UPDATE seats SET role = ?3 WHERE table_id = ?1 AND id = ?2",
+        "UPDATE seats SET role = ?3 WHERE table_id = ?1 AND id = ?2 AND kind != 'npc'",
         params![id, seat, body.role],
     )?)?;
     state.events.changed(&id);
@@ -343,10 +343,7 @@ pub async fn remove_seat(
     Path((id, seat)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     access::runner(&state, &id, &credentials(&headers))?;
-    seat_found(state.db().execute(
-        "DELETE FROM seats WHERE table_id = ?1 AND id = ?2",
-        params![id, seat],
-    )?)?;
+    seat_found(crate::own::remove_seat(&state.db(), &id, &seat)?)?;
     state.events.changed(&id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -362,7 +359,7 @@ pub async fn ban(
         let db = state.db();
         let found: Option<(Option<String>, String)> = db
             .query_row(
-                "SELECT player_id, snapshot FROM seats WHERE table_id = ?1 AND id = ?2",
+                "SELECT player_id, snapshot FROM seats WHERE table_id = ?1 AND id = ?2 AND kind != 'npc'",
                 params![id, seat],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -454,38 +451,51 @@ pub async fn change(
         }
         _ => {}
     }
-    let member = {
-        let db = state.db();
-        let (text, permissions): (String, String) = db
-            .query_row(
-                "SELECT snapshot, permissions FROM seats WHERE table_id = ?1 AND id = ?2",
-                params![id, seat],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| AppError::not_found("That character left the party"))?;
-        let mut snapshot: Snapshot = serde_json::from_str(&text)?;
-        let sheet = snapshot.rules_sheet().ok_or_else(|| {
-            AppError::conflict(format!("{} has no sheet yet", snapshot.summary.name))
-        })?;
-        let before = snapshot.facts.clone();
-        snapshot.set_state(hit_points::apply(&snapshot.state(), sheet, &change));
-        // The DM's own change isn't the player's: the facts the next save is compared with
-        // have it already.
-        snapshot.refresh_table_facts();
-        // A player's own change on the wifi is noted for the DM, as a save from their sheet is.
-        if !access.runs() {
-            let noted = yuki_vtt_rules::changes::changes(&before, &snapshot.facts);
-            crate::play::note_changes(&db, &id, &snapshot.summary.name, noted)?;
-        }
-        db.execute(
-            "UPDATE seats SET snapshot = ?3, updated_at = ?4 WHERE table_id = ?1 AND id = ?2",
-            params![id, seat, serde_json::to_string(&snapshot)?, ids::now()],
-        )?;
-        snapshot.member(&seat, &serde_json::from_str(&permissions)?)
-    };
+    let member = change_seat(&state.db(), &id, &seat, &change, !access.runs())?;
     state.events.changed(&id);
     Ok(Json(member))
+}
+
+/// Makes a change to a seated character, and gives it as the table sees it now. A player's own
+/// change is noted for the DM, as a save from their sheet is.
+pub fn change_seat(
+    db: &Connection,
+    table_id: &str,
+    seat: &str,
+    change: &TableChange,
+    by_player: bool,
+) -> Result<Value> {
+    let (text, permissions): (String, String) = db
+        .query_row(
+            "SELECT snapshot, permissions FROM seats WHERE table_id = ?1 AND id = ?2",
+            params![table_id, seat],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| AppError::not_found("That character left the party"))?;
+    let mut snapshot: Snapshot = serde_json::from_str(&text)?;
+    let sheet = snapshot
+        .rules_sheet()
+        .ok_or_else(|| AppError::conflict(format!("{} has no sheet yet", snapshot.summary.name)))?;
+    let before = snapshot.facts.clone();
+    snapshot.set_state(hit_points::apply(&snapshot.state(), sheet, change));
+    // The DM's own change isn't the player's: the facts the next save is compared with
+    // have it already.
+    snapshot.refresh_table_facts();
+    if by_player {
+        let noted = yuki_vtt_rules::changes::changes(&before, &snapshot.facts);
+        crate::play::note_changes(db, table_id, &snapshot.summary.name, noted)?;
+    }
+    db.execute(
+        "UPDATE seats SET snapshot = ?3, updated_at = ?4 WHERE table_id = ?1 AND id = ?2",
+        params![
+            table_id,
+            seat,
+            serde_json::to_string(&snapshot)?,
+            ids::now()
+        ],
+    )?;
+    Ok(snapshot.member(seat, &serde_json::from_str(&permissions)?))
 }
 
 /// Someone the DM keeps out of a table: the id the website gave them, and the character they
@@ -526,21 +536,30 @@ pub async fn party(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     let mut rows =
-        db.prepare("SELECT id, role, snapshot FROM seats WHERE table_id = ?1 ORDER BY created_at")?;
+        db.prepare("SELECT id, role, snapshot, kind, own FROM seats WHERE table_id = ?1 AND kind != 'screen' ORDER BY created_at")?;
     let seats = rows
         .query_map([&id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut members = Vec::new();
-    for (seat_id, role, text) in seats {
+    let (mut members, mut npcs) = (Vec::new(), Vec::new());
+    for (seat_id, role, text, kind, own) in seats {
         let snapshot: Snapshot = serde_json::from_str(&text)?;
-        members.push(json!({
+        let list = if kind == "npc" {
+            &mut npcs
+        } else {
+            &mut members
+        };
+        list.push(json!({
             "seatId": seat_id,
+            // The DM brought it, so the DM may play it as theirs.
+            "own": own,
             "browser": snapshot.character_id.is_none(),
             "player": Value::Null,
             "role": role,
@@ -558,6 +577,8 @@ pub async fn party(
         "askToJoin": ask_to_join,
         "requests": crate::requests::waiting(&db, &id)?,
         "members": members,
+        // Characters the DM plays.
+        "npcs": npcs,
         "banned": bans(&banned)?,
     })))
 }

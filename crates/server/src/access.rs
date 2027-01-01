@@ -234,6 +234,11 @@ pub fn at_table(state: &AppState, table_id: &str, credentials: &Credentials) -> 
         )
         .optional()?;
     let (seat_id, role, permissions, snapshot, kind) = seat.ok_or_else(missing)?;
+    // The seat of a character the DM plays takes its saves and nothing else: the table is opened
+    // as the DM.
+    if kind == "npc" {
+        return Err(missing());
+    }
     let screen = kind == "screen";
     let name = serde_json::from_str::<serde_json::Value>(&snapshot)?["summary"]["name"]
         .as_str()

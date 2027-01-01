@@ -255,7 +255,7 @@ pub fn tables(data: &Path) -> Result<Vec<TableCard>, String> {
     let read = || -> rusqlite::Result<Vec<TableCard>> {
         let db = db::open(&path)?;
         let mut rows = db.prepare(
-            "SELECT t.id, t.name, t.updated_at, (SELECT COUNT(*) FROM seats s WHERE s.table_id = t.id)
+            "SELECT t.id, t.name, t.updated_at, (SELECT COUNT(*) FROM seats s WHERE s.table_id = t.id AND s.kind != 'npc')
              FROM tables t ORDER BY t.updated_at DESC",
         )?;
         rows.query_map([], |row| {
