@@ -57,6 +57,8 @@ const PARTS: [(&str, &[&str]); 6] = [
             "role",
             "permissions",
             "player_id",
+            "kind",
+            "own",
             "snapshot",
             "created_at",
             "updated_at",
@@ -128,8 +130,9 @@ fn as_json(value: ValueRef<'_>) -> Value {
 }
 
 // Columns kept as numbers; every other one is text.
-const NUMBERS: [&str; 12] = [
+const NUMBERS: [&str; 13] = [
     "locked",
+    "own",
     "guests",
     "ask_to_join",
     "shared_sight",
@@ -177,6 +180,10 @@ fn fits(column: &str, value: &Value) -> bool {
 // The parts of a row that only make sense together.
 fn row_fits(part: &str, row: &Value) -> bool {
     match part {
+        // A backup from before the DM had characters of their own says nothing of the kind.
+        "seats" => row
+            .get("kind")
+            .is_none_or(|kind| kind == "character" || kind == "npc"),
         "scenes" => holds::<crate::maps::TableMap>(&row["data"]),
         "log" => {
             let data = row["data"]

@@ -14,6 +14,10 @@ pub struct Combatant {
     /// A seated character; monsters and NPCs the DM adds have none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seat_id: Option<String>,
+    /// A character the DM plays: the seat its sheet sits at. Its hit points and armour class are
+    /// the sheet's, and players are never told there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_seat: Option<String>,
     /// The DM's fighters: hit points and armour class. Players get a word or nothing instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hp: Option<Hp>,
@@ -323,6 +327,53 @@ pub fn change(encounter: &Encounter, id: &str, change: Change) -> Encounter {
     reordered(encounter, combatants)
 }
 
+/// The DM's own characters in the fight, with the hit points and armour class of their sheets,
+/// which `sheet` gives by seat.
+pub fn with_sheets(
+    encounter: &Encounter,
+    sheet: impl Fn(&str) -> Option<(Option<Hp>, Option<i32>)>,
+) -> Encounter {
+    let combatants = encounter
+        .combatants
+        .iter()
+        .map(|c| match c.sheet_seat.as_deref().and_then(&sheet) {
+            Some((hp, ac)) => Combatant {
+                hp,
+                ac,
+                ..c.clone()
+            },
+            None => c.clone(),
+        })
+        .collect();
+    Encounter {
+        combatants,
+        ..encounter.clone()
+    }
+}
+
+/// Turns a character of the DM's into one of the party's in the fight, or back.
+pub fn show_fighter(encounter: &Encounter, seat: &str, shown: bool) -> Encounter {
+    let combatants = encounter
+        .combatants
+        .iter()
+        .map(|c| {
+            let held = if shown { &c.sheet_seat } else { &c.seat_id };
+            if held.as_deref() != Some(seat) {
+                return c.clone();
+            }
+            Combatant {
+                seat_id: shown.then(|| seat.to_string()),
+                sheet_seat: (!shown).then(|| seat.to_string()),
+                ..c.clone()
+            }
+        })
+        .collect();
+    Encounter {
+        combatants,
+        ..encounter.clone()
+    }
+}
+
 /// The fight as players see it: no armour class for the DM's fighters, and their hit points as
 /// the DM chose to show them (exact, a word like "bloodied", or not at all).
 pub fn for_players(encounter: &Encounter) -> Encounter {
@@ -337,6 +388,7 @@ pub fn for_players(encounter: &Encounter) -> Encounter {
             let mut seen = Combatant {
                 ac: None,
                 hp: None,
+                sheet_seat: None,
                 ..c.clone()
             };
             match (c.hp, shown) {
@@ -382,6 +434,7 @@ mod tests {
             initiative: 0,
             bonus,
             seat_id: None,
+            sheet_seat: None,
             hp: None,
             ac: None,
             health: None,
@@ -529,5 +582,39 @@ mod tests {
         );
         let rolled = reroll(&fight, false, || 20);
         assert_eq!(rolled.combatants[0].initiative, 20);
+    }
+
+    #[test]
+    fn a_character_of_the_dms_shows_players_a_monster() {
+        let fight = Encounter {
+            round: 1,
+            turn: 0,
+            combatants: vec![Combatant {
+                sheet_seat: Some("s9".into()),
+                ..fighter("Vexaline", 2)
+            }],
+            show_health: None,
+        };
+        let filled = with_sheets(&fight, |seat| {
+            assert_eq!(seat, "s9");
+            Some((
+                Some(Hp {
+                    current: 9,
+                    max: 30,
+                }),
+                Some(15),
+            ))
+        });
+        assert_eq!(filled.combatants[0].ac, Some(15));
+        let seen = &for_players(&filled).combatants[0];
+        assert_eq!(seen.health.as_deref(), Some("bloodied"));
+        assert_eq!((seen.hp, seen.ac, &seen.sheet_seat), (None, None, &None));
+        // Its sheet gone, it fights on without numbers.
+        assert_eq!(with_sheets(&fight, |_| None), fight);
+
+        let shown = show_fighter(&fight, "s9", true);
+        assert_eq!(shown.combatants[0].seat_id.as_deref(), Some("s9"));
+        assert_eq!(shown.combatants[0].sheet_seat, None);
+        assert_eq!(show_fighter(&shown, "s9", false), fight);
     }
 }

@@ -1417,7 +1417,7 @@ pub async fn place_party(
     let seated: Vec<(String, String)> = {
         let db = state.db();
         let mut rows =
-            db.prepare("SELECT id, snapshot FROM seats WHERE table_id = ?1 ORDER BY created_at")?;
+            db.prepare("SELECT id, snapshot FROM seats WHERE table_id = ?1 AND kind = 'character' ORDER BY created_at")?;
         rows.query_map([&id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
