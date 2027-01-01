@@ -1303,16 +1303,19 @@ pub async fn show(
     {
         let db = state.db();
         load(&db, &id, &scene)?;
-        crate::passages::bring_back(&db, &id, &scene)?;
-        db.execute(
+        // Those brought back and the map shown are saved together, or not at all.
+        let tx = db.unchecked_transaction()?;
+        crate::passages::bring_back(&tx, &id, &scene)?;
+        tx.execute(
             "UPDATE tables SET active_scene_id = ?2 WHERE id = ?1",
             [&id, &scene],
         )?;
         // Everyone sees it, wherever passages took them.
-        db.execute(
+        tx.execute(
             "UPDATE seats SET scene_id = NULL WHERE table_id = ?1",
             [&id],
         )?;
+        tx.commit()?;
     }
     state.events.changed(&id);
     Ok(StatusCode::NO_CONTENT)

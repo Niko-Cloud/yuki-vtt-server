@@ -291,8 +291,27 @@ async fn takes_a_token_through_a_passage_on_its_map_or_to_another_its_player_see
     let party = format!("{}/passages/{stairs}/party", at(&cave));
     let (refused, _) = call(&app, player, "POST", &party, None).await;
     assert_ne!(refused, StatusCode::NO_CONTENT);
+    // When one of them can't be moved, nobody is.
+    state
+        .db()
+        .execute_batch(&format!(
+            "CREATE TRIGGER stuck BEFORE UPDATE OF scene_id ON seats WHEN NEW.id = '{wren_seat}'
+             BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        ))
+        .unwrap();
+    let mut events = state.events.listen(&t.id);
+    let (failed, _) = call(&app, As::Dm, "POST", &party, None).await;
+    assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+    let cave_now = scene_of(As::Dm, Some(cave.clone())).await;
+    assert!(token_of(&cave_now, &tam_seat).is_some() && token_of(&cave_now, &wren_seat).is_some());
+    assert_eq!(scene_of(player, None).await["id"], cave.as_str());
+    assert!(events.try_recv().is_err());
+    state.db().execute_batch("DROP TRIGGER stuck").unwrap();
     let (status, _) = call(&app, As::Dm, "POST", &party, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    // One change for the whole party, so every screen fetches the table once.
+    assert!(events.try_recv().unwrap().contains("change"));
+    assert!(events.try_recv().is_err());
     let attic_now = scene_of(As::Dm, Some(attic.clone())).await;
     let mut spots: Vec<(f64, f64)> = attic_now["tokens"]
         .as_array()
