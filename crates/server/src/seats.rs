@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 // As many as at the website's own tables.
-const MOST_SEATS: i64 = 12;
+pub const MOST_SEATS: i64 = 12;
 
 struct Invited {
     id: String,
@@ -74,15 +74,16 @@ pub async fn invite(
 ) -> Result<Json<Value>> {
     let db = state.db();
     let table = invited(&db, &invite)?;
-    let seats: i64 = db.query_row(
-        "SELECT COUNT(*) FROM seats WHERE table_id = ?1",
+    // Characters the DM plays take a seat, but nobody is told of them.
+    let (seats, taken): (i64, i64) = db.query_row(
+        "SELECT COUNT(*) FILTER (WHERE kind != 'npc'), COUNT(*) FROM seats WHERE table_id = ?1",
         [&table.id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok(Json(json!({
         "party": { "id": table.id, "name": table.name, "edition": table.edition, "dm": table.dm_name, "locked": table.locked, "guests": table.guests },
         "seats": seats,
-        "full": seats >= MOST_SEATS,
+        "full": taken >= MOST_SEATS,
     })))
 }
 
@@ -204,7 +205,7 @@ pub fn table_of_invite(db: &Connection, invite: &str) -> Result<(String, String)
 
 // A signed copy for joining sits down once. The ones kept are only as old as a copy can be
 // and still be fresh.
-fn once(db: &Connection, signature: &str) -> Result<()> {
+pub fn once(db: &Connection, signature: &str) -> Result<()> {
     let now = ids::now();
     db.execute(
         "DELETE FROM used_joins WHERE used_at < ?1",
@@ -321,7 +322,7 @@ pub async fn leave(
             table
         } else {
             let (seat, table, _, _) = by_token(&db, &token)?;
-            db.execute("DELETE FROM seats WHERE id = ?1", [&seat])?;
+            crate::own::remove_seat(&db, &table, &seat)?;
             table
         }
     };

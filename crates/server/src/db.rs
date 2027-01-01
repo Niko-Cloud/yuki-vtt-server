@@ -215,6 +215,10 @@ const STEPS: &[&str] = &[
     r#"
     ALTER TABLE lan_passes ADD COLUMN ends_token TEXT;
 "#,
+    // A seat the DM sat a character of their own at (kind 'npc' while players aren't shown it).
+    r#"
+    ALTER TABLE seats ADD COLUMN own INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

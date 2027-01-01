@@ -25,7 +25,7 @@ const LOG_SHOWN: usize = 30;
 const LOG_PAGE: usize = 30;
 const LOG_KEPT: i64 = 300;
 
-fn d20() -> i32 {
+pub(crate) fn d20() -> i32 {
     rand::rng().random_range(1..=20)
 }
 
@@ -33,10 +33,10 @@ fn credentials(headers: &HeaderMap) -> Credentials {
     Credentials::from(headers, None)
 }
 
-struct Seat {
-    id: String,
-    permissions: Value,
-    snapshot: Snapshot,
+pub(crate) struct Seat {
+    pub id: String,
+    pub permissions: Value,
+    pub snapshot: Snapshot,
 }
 
 /// Each seat at the table, with its character's darkvision (none when it has none).
@@ -44,7 +44,7 @@ pub fn darkvision_by_seat(
     db: &Connection,
     table_id: &str,
 ) -> Result<std::collections::HashMap<String, Option<f64>>> {
-    Ok(seats(db, table_id)?
+    Ok(seats(db, table_id, "character")?
         .iter()
         .map(|seat| {
             let member = seat.snapshot.member(&seat.id, &seat.permissions);
@@ -53,12 +53,14 @@ pub fn darkvision_by_seat(
         .collect())
 }
 
-fn seats(db: &Connection, table_id: &str) -> Result<Vec<Seat>> {
+/// The players' characters at the table (`character`), or the ones the DM plays (`npc`), which
+/// have to be asked for by name so they never slip into what players get.
+pub(crate) fn seats(db: &Connection, table_id: &str, kind: &str) -> Result<Vec<Seat>> {
     let mut rows = db.prepare(
-        "SELECT id, permissions, snapshot FROM seats WHERE table_id = ?1 AND kind != 'screen' ORDER BY created_at",
+        "SELECT id, permissions, snapshot FROM seats WHERE table_id = ?1 AND kind = ?2 ORDER BY created_at",
     )?;
     let found = rows
-        .query_map([table_id], |row| {
+        .query_map([table_id, kind], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -140,7 +142,8 @@ pub async fn view(
         [&id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let seated = seats(&db, &id)?;
+    let seated = seats(&db, &id, "character")?;
+    let npcs = seats(&db, &id, "npc")?;
     // Players see the map the DM shows, or the one a passage took them to.
     let looking = if access.runs() {
         query.scene.clone().or(active_scene.clone())
@@ -188,7 +191,7 @@ pub async fn view(
         vec![]
     };
     let (log, log_more) = log_page(&db, &id, &access, None, LOG_SHOWN)?;
-    let view = json!({
+    let mut view = json!({
         "party": {
             "id": id,
             "name": name,
@@ -203,6 +206,7 @@ pub async fn view(
         "encounter": encounter
             .map(|text| serde_json::from_str::<Encounter>(&text))
             .transpose()?
+            .map(|fight| crate::own::with_sheets(&fight, &npcs))
             .map(|fight| if access.runs() { fight } else { encounter::for_players(&fight) }),
         "scene": shown,
         "scenes": if access.runs() { maps::list(&db, &id)? } else { vec![] },
@@ -231,6 +235,13 @@ pub async fn view(
         // Waiting to join: for whoever runs the table, to let in from the map room.
         "requests": if access.runs() { crate::requests::waiting(&db, &id)? } else { vec![] },
     });
+    // The characters the DM plays are for whoever runs the table alone.
+    if access.runs() {
+        view["npcs"] = npcs
+            .iter()
+            .map(|seat| seat.snapshot.member(&seat.id, &seat.permissions))
+            .collect();
+    }
     // Who the copy is for: what they may see decides what they get.
     let mut seats = access.seat_ids.clone();
     seats.sort();
@@ -445,14 +456,16 @@ fn author(
     let Some(seat_id) = seat_id else {
         return Ok(access.name.clone());
     };
-    if !access.seat_ids.iter().any(|s| s == seat_id) {
-        return Err(AppError::not_found("Not your seat"));
-    }
-    let text: String = db.query_row(
-        "SELECT snapshot FROM seats WHERE table_id = ?1 AND id = ?2",
-        [table_id, seat_id],
-        |row| row.get(0),
-    )?;
+    // Whoever runs the table speaks for the characters the DM brought.
+    let text: String = db
+        .query_row(
+            "SELECT snapshot FROM seats WHERE table_id = ?1 AND id = ?2 AND (own OR NOT ?3)",
+            params![table_id, seat_id, access.runs()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .filter(|_| access.runs() || access.seat_ids.iter().any(|s| s == seat_id))
+        .ok_or_else(|| AppError::not_found("Not your seat"))?;
     Ok(serde_json::from_str::<Snapshot>(&text)?.summary.name)
 }
 
@@ -1023,12 +1036,13 @@ pub async fn seat_sheet(
     headers: HeaderMap,
     Path((id, seat)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
-    access::at_table(&state, &id, &credentials(&headers))?;
+    let access = access::at_table(&state, &id, &credentials(&headers))?;
     let text: String = state
         .db()
         .query_row(
-            "SELECT snapshot FROM seats WHERE table_id = ?1 AND id = ?2",
-            [&id, &seat],
+            // Players aren't told of a character the DM plays.
+            "SELECT snapshot FROM seats WHERE table_id = ?1 AND id = ?2 AND (kind != 'npc' OR ?3)",
+            params![id, seat, access.runs()],
             |row| row.get(0),
         )
         .optional()?
@@ -1038,7 +1052,7 @@ pub async fn seat_sheet(
 
 // The fight. Only the DM and co-DMs run it.
 
-fn running(db: &Connection, id: &str) -> Result<Encounter> {
+pub(crate) fn running(db: &Connection, id: &str) -> Result<Encounter> {
     let stored: Option<String> =
         db.query_row("SELECT encounter FROM tables WHERE id = ?1", [id], |row| {
             row.get(0)
@@ -1049,7 +1063,7 @@ fn running(db: &Connection, id: &str) -> Result<Encounter> {
         .ok_or_else(|| AppError::bad("No fight is going on: start one first"))
 }
 
-fn save(db: &Connection, id: &str, encounter: Option<&Encounter>) -> Result<()> {
+pub(crate) fn save(db: &Connection, id: &str, encounter: Option<&Encounter>) -> Result<()> {
     let text = encounter.map(serde_json::to_string).transpose()?;
     db.execute(
         "UPDATE tables SET encounter = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1078,13 +1092,14 @@ pub async fn start(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     fight(&state, &headers, &id, |db| {
-        let fighters = seats(db, &id)?
+        let fighters = seats(db, &id, "character")?
             .into_iter()
             .map(|seat| Combatant {
                 name: seat.snapshot.summary.name.clone(),
                 bonus: seat.snapshot.summary.initiative.unwrap_or(0) as i32,
                 initiative: 0,
                 seat_id: Some(seat.id.clone()),
+                sheet_seat: None,
                 id: seat.id,
                 hp: None,
                 ac: None,
@@ -1165,6 +1180,7 @@ pub async fn add(
             initiative,
             bonus: body.bonus,
             seat_id: None,
+            sheet_seat: None,
             hp,
             ac: body.ac.map(ac_ok).transpose()?,
             health: None,
@@ -1222,9 +1238,11 @@ pub async fn change_combatant(
 ) -> Result<StatusCode> {
     fight(&state, &headers, &id, |db| {
         let fight = running(db, &id)?;
-        if !fight.combatants.iter().any(|c| c.id == combatant) {
-            return Err(AppError::not_found("They are not in the fight"));
-        }
+        let fighter = fight
+            .combatants
+            .iter()
+            .find(|c| c.id == combatant)
+            .ok_or_else(|| AppError::not_found("They are not in the fight"))?;
         if body.initiative.is_some_and(|i| !(-20..=60).contains(&i)) {
             return Err(AppError::bad("Initiative is -20 to 60"));
         }
@@ -1248,7 +1266,7 @@ pub async fn change_combatant(
                     .collect::<Result<Vec<_>>>()
             })
             .transpose()?;
-        let change = encounter::Change {
+        let mut change = encounter::Change {
             name: body
                 .name
                 .as_deref()
@@ -1259,6 +1277,13 @@ pub async fn change_combatant(
             ac: body.ac.map(|ac| ac.map(ac_ok).transpose()).transpose()?,
             effects,
         };
+        // Those are its sheet's: what changed is done to the character instead.
+        if let Some(seat) = &fighter.sheet_seat {
+            change.ac = None;
+            if let Some(Some(hp)) = change.hp.take() {
+                crate::own::set_hit_points(db, &id, seat, hp.current)?;
+            }
+        }
         save(
             db,
             &id,

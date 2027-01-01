@@ -20,6 +20,7 @@ pub mod lan;
 pub mod library;
 pub mod limits;
 pub mod maps;
+pub mod own;
 pub mod pack;
 pub mod passages;
 pub mod pictures;
@@ -151,6 +152,8 @@ fn api() -> Router<AppState> {
         .route("/tables/{id}/seats/{seat}/permissions", patch(tables::set_permissions))
         .route("/tables/{id}/seats/{seat}/ban", post(tables::ban))
         .route("/tables/{id}/bans/{player}", axum::routing::delete(tables::unban))
+        .route("/tables/{id}/seats/{seat}/shown", patch(own::show))
+        .route("/tables/{id}/encounter/own", post(own::add))
         .route("/tables/{id}/encounter", post(play::start).delete(play::end).patch(play::change_encounter))
         .route("/tables/{id}/encounter/roll", post(play::reroll))
         .route("/tables/{id}/encounter/combatants", post(play::add))
